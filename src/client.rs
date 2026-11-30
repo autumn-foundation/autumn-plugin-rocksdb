@@ -17,6 +17,10 @@
 //! - After [`RocksDb::close`], new calls fail with [`RocksDbError::ShuttingDown`].
 //!   The close waits up to 5 seconds for open calls.
 //!   Then it flushes a writable file database, if `flush_on_shutdown` is `true`, and closes it.
+//! - A tenant scope adds its key prefix to each key of [`Keyspace`], [`Scan`] and [`Batch`].
+//!   It removes the prefix from each returned key and cursor. A scan never leaves the prefix range.
+//!   The size limits apply to the key without the prefix.
+//! - A tenant scope refuses [`RocksDb::with_db`] and [`RocksDb::checkpoint`] with [`RocksDbError::NotSupported`].
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

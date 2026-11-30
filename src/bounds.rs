@@ -7,6 +7,7 @@
 //! - [`Bounds::new`] joins a prefix, an inclusive start, an exclusive end and an exclusive cursor.
 //!   The lower bound is inclusive. The upper bound is exclusive. `None` means "no upper bound".
 //! - A key is in the bounds only if it satisfies each given condition.
+//! - [`Range::scoped`] adds a scope prefix to each condition. Each key in its bounds starts with the scope.
 
 /// The key range of one scan.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -9,6 +9,8 @@
 //! - `autumn_cache` and `autumn_sessions` have a compaction filter. It removes expired envelopes.
 //! - Setup hooks run in order after the open. A failed hook stops the open.
 //! - On Unix, a new database directory and its new parents have mode `0700`.
+//! - With shared memory, each database uses the shared block cache and the shared write buffer manager.
+//!   The shared cache replaces `block_cache_bytes`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

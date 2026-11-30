@@ -6,6 +6,7 @@ use autumn_web::config::{DatabaseConfig, DatabaseFleetConfig};
 use autumn_web::db::fleet_replication::FleetReplication;
 use autumn_web::db::fleet_tombstones::FleetTombstones;
 use autumn_web::db::{RuntimeConnection, create_pool};
+use autumn_web::fleet_layout::FleetMode;
 use autumn_web::plugin_conformance::CheckStatus;
 use autumn_web::plugin_conformance::fleet::{FleetFixture, run_fleet_conformance};
 use autumn_web::reexports::diesel_async::pooled_connection::deadpool::Pool;
@@ -14,12 +15,17 @@ use autumn_web::replication::{FileDestination, ReplicaDestination, ReplicationSe
 use super::*;
 
 /// The kit fixture. With `replicated`, generations go to a local directory.
+/// The fleet uses `mode`, whatever mode the kit asks for.
 struct Fixture {
     replicated: bool,
+    mode: FleetMode,
 }
 
 /// The fixture with no replica.
-const PLAIN: Fixture = Fixture { replicated: false };
+const PLAIN: Fixture = Fixture {
+    replicated: false,
+    mode: FleetMode::Tenant,
+};
 
 fn control_pool(dir: &Path) -> Pool<RuntimeConnection> {
     create_pool(&DatabaseConfig {
@@ -42,15 +48,14 @@ impl FleetFixture for Fixture {
     )]
     async fn fleet(
         &self,
-        config: DatabaseFleetConfig,
+        mut config: DatabaseFleetConfig,
     ) -> Result<DatabaseFleet<RocksDbEngine>, String> {
+        config.mode = self.mode;
         let scratch = Path::new(&config.root)
             .parent()
             .ok_or("the root has no parent")?
             .to_path_buf();
-        let engine = RocksDbEngine::new(RocksDbConfig::default())
-            .resident_bytes(1024)
-            .ship_every(Duration::from_hours(1));
+        let engine = RocksDbEngine::new(RocksDbConfig::default()).ship_every(Duration::from_hours(1));
         let fleet = DatabaseFleet::with_engine(&config, engine).map_err(|e| e.to_string())?;
         if self.replicated {
             let destination: Arc<dyn ReplicaDestination> = Arc::new(
@@ -130,19 +135,35 @@ async fn the_engine_passes_the_fleet_conformance_kit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replicated_engine_passes_every_check() {
+    for mode in [FleetMode::Tenant, FleetMode::Slot] {
+        let scratch = tempfile::tempdir().unwrap();
+        let fixture = Fixture {
+            replicated: true,
+            mode,
+        };
+        let report = run_fleet_conformance("rocksdb", &fixture, scratch.path()).await;
+        assert!(report.passed(), "{mode:?}: {}", report.to_text_report());
+        for check in &report.checks {
+            assert_eq!(
+                check.status,
+                CheckStatus::Pass,
+                "{mode:?} {}: {}",
+                check.name,
+                check.message
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_passes_the_kit_in_slot_mode() {
     let scratch = tempfile::tempdir().unwrap();
-    let fixture = Fixture { replicated: true };
+    let fixture = Fixture {
+        replicated: false,
+        mode: FleetMode::Slot,
+    };
     let report = run_fleet_conformance("rocksdb", &fixture, scratch.path()).await;
     assert!(report.passed(), "{}", report.to_text_report());
-    for check in &report.checks {
-        assert_eq!(
-            check.status,
-            CheckStatus::Pass,
-            "{}: {}",
-            check.name,
-            check.message
-        );
-    }
 }
 
 fn fleet_config(root: &Path) -> DatabaseFleetConfig {
@@ -328,11 +349,11 @@ fn the_config_reads_the_fleet_and_the_engine_keys() {
             r#"
             mode = "tenant"
             root = "data/tenants"
-            max_resident_bytes = 4096
+            max_resident_bytes = 9000
             ship_every_secs = 5
-            resident_bytes = 1024
+            shared_cache_bytes = 4096
+            shared_write_buffer_bytes = 2048
             [engine]
-            block_cache_bytes = 2048
             max_concurrent_calls = 3
             [ownership]
             owner = "host-a"
@@ -341,14 +362,17 @@ fn the_config_reads_the_fleet_and_the_engine_keys() {
     )
     .unwrap();
     assert_eq!(config.fleet.root, "data/tenants");
-    assert_eq!(config.fleet.max_resident_bytes, 4096);
+    assert_eq!(config.fleet.max_resident_bytes, 9000);
     assert_eq!(config.ship_every, Duration::from_secs(5));
-    assert_eq!(config.resident_bytes, 1024);
-    assert_eq!(config.engine.block_cache_bytes, Some(2048));
+    assert_eq!(config.shared_cache_bytes, 4096);
+    assert_eq!(config.shared_write_buffer_bytes, 2048);
     assert_eq!(config.engine.max_concurrent_calls, 3);
     assert_eq!(config.fleet.ownership.unwrap().owner, "host-a");
     let engine = RocksDbFleetConfig::new(fleet_config(Path::new("x"))).engine();
-    assert!(format!("{engine:?}").contains("resident_bytes"));
+    assert!(format!("{engine:?}").contains("shared_cache_bytes"));
+    let config = RocksDbFleetConfig::new(fleet_config(Path::new("x")));
+    assert_eq!(config.shared_cache_bytes, DEFAULT_SHARED_CACHE_BYTES);
+    assert_eq!(config.shared_write_buffer_bytes, DEFAULT_SHARED_WRITE_BUFFER_BYTES);
     assert_eq!(engine.ship_mode().every(), Some(DEFAULT_SHIP_EVERY));
 }
 
@@ -376,12 +400,28 @@ fn the_config_refuses_bad_values() {
             "ship_every_secs",
         ),
         (
-            "mode = \"tenant\"\nroot = \"r\"\nresident_bytes = -1",
-            "resident_bytes",
+            "mode = \"tenant\"\nroot = \"r\"\nshared_cache_bytes = -1",
+            "shared_cache_bytes",
         ),
         (
-            "mode = \"tenant\"\nroot = \"r\"\nresident_bytes = 0",
-            "resident_bytes",
+            "mode = \"tenant\"\nroot = \"r\"\nshared_cache_bytes = 0",
+            "shared_cache_bytes",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\nshared_write_buffer_bytes = \"x\"",
+            "shared_write_buffer_bytes",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\nshared_write_buffer_bytes = 0",
+            "shared_write_buffer_bytes",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\nmax_resident_bytes = 4096\nshared_cache_bytes = 4096",
+            "max_resident_bytes",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\n[engine]\nblock_cache_bytes = 1024",
+            "engine.block_cache_bytes",
         ),
         ("mode = \"tenant\"\nroot = \" \"", "root"),
         ("root = \"r\"", "fleet"),
@@ -436,7 +476,7 @@ fn the_plugin_resolves_an_explicit_config() {
     let good = RocksDbFleetConfig::new(fleet_config(Path::new("data")));
     assert!(RocksDbFleetPlugin::resolve(&FleetSource::Explicit(Box::new(good.clone()))).is_ok());
     let mut bad = good;
-    bad.resident_bytes = 0;
+    bad.shared_cache_bytes = 0;
     assert!(RocksDbFleetPlugin::resolve(&FleetSource::Explicit(Box::new(bad))).is_err());
     let plugin = RocksDbFleetPlugin::default()
         .config_section("tenants")
@@ -480,4 +520,258 @@ async fn ownership_needs_a_store() {
     let state = AppState::for_test();
     let err = start(&state, &config, config.engine()).await.err().unwrap();
     assert!(err.contains("ownership"), "{err}");
+}
+
+fn slot_config(root: &Path) -> DatabaseFleetConfig {
+    let mut config = fleet_config(root);
+    config.mode = FleetMode::Slot;
+    config
+}
+
+/// Two tenants in one slot of `fleet`.
+fn same_slot(fleet: &DatabaseFleet<RocksDbEngine>) -> (String, String) {
+    let mut seen: HashMap<FleetDbKey, String> = HashMap::new();
+    for n in 0..100_000 {
+        let tenant = format!("t{n}");
+        let key = fleet.key_for(&tenant).unwrap();
+        if let Some(first) = seen.insert(key, tenant.clone()) {
+            return (first, tenant);
+        }
+    }
+    panic!("no two tenants share a slot");
+}
+
+#[test]
+fn a_tenant_prefix_ends_with_ff() {
+    assert_eq!(tenant_prefix("ab"), b"ab\xFF");
+    assert_eq!(tenant_prefix("é"), b"\xC3\xA9\xFF");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_databases_share_one_cache_and_report_their_memory() {
+    let scratch = tempfile::tempdir().unwrap();
+    let engine = RocksDbEngine::new(RocksDbConfig::default())
+        .shared_cache_bytes(4 * 1024 * 1024)
+        .shared_write_buffer_bytes(2 * 1024 * 1024);
+    let fleet = DatabaseFleet::with_engine(&fleet_config(&scratch.path().join("f")), engine).unwrap();
+    let (a, b) = (key(&fleet, "acme"), key(&fleet, "beta"));
+    let da = fleet.open(&a).await.unwrap();
+    let db = fleet.open(&b).await.unwrap();
+    for lease in [&da, &db] {
+        let capacity = lease
+            .handle()
+            .with_db(|db| db.property_int_value("rocksdb.block-cache-capacity"))
+            .await
+            .unwrap();
+        assert_eq!(capacity, Some(4 * 1024 * 1024));
+    }
+    da.handle().put("big", vec![1_u8; 256 * 1024]).await.unwrap();
+    let engine = fleet.engine();
+    let (ra, rb) = (engine.resident_bytes(da.handle()), engine.resident_bytes(db.handle()));
+    assert!(ra >= 256 * 1024, "{ra}");
+    assert!(ra > rb, "{ra} {rb}");
+    assert!(engine.memory.write_buffer_usage() >= 256 * 1024);
+    let handle = da.handle().clone();
+    drop(da);
+    fleet.close(&a).await;
+    assert_eq!(engine.resident_bytes(&handle), 0);
+    drop(db);
+    fleet.close_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_engine_ignores_the_block_cache_of_the_template() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut template = RocksDbConfig::default();
+    template.block_cache_bytes = Some(1024);
+    let engine = RocksDbEngine::new(template).shared_cache_bytes(3 * 1024 * 1024);
+    let fleet = DatabaseFleet::with_engine(&fleet_config(&scratch.path().join("f")), engine).unwrap();
+    let lease = fleet.open(&key(&fleet, "acme")).await.unwrap();
+    let capacity = lease
+        .handle()
+        .with_db(|db| db.property_int_value("rocksdb.block-cache-capacity"))
+        .await
+        .unwrap();
+    assert_eq!(capacity, Some(3 * 1024 * 1024));
+    drop(lease);
+    fleet.close_all().await;
+}
+
+async fn runtime(config: DatabaseFleetConfig) -> (AppState, FleetRuntime) {
+    let mut config = RocksDbFleetConfig::new(config);
+    config.engine.column_families = vec!["events".to_owned()];
+    let state = AppState::for_test();
+    let runtime = start(&state, &config, config.engine()).await.unwrap();
+    (state, runtime)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_fleet_does_not_scope_keys() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (state, runtime) = runtime(fleet_config(&scratch.path().join("f"))).await;
+    let db = FleetRocksDb::for_key(&state, "acme").await.unwrap();
+    db.put("k", "v").await.unwrap();
+    assert_eq!(db.lease().handle().get("k").await.unwrap(), Some(b"v".to_vec()));
+    assert_eq!(db.lease().key(), &runtime.fleet.key_for("acme").unwrap());
+    assert!(format!("{db:?}").contains("FleetRocksDb"));
+    drop(db);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_fleet_scopes_each_tenant_to_its_prefix() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (state, runtime) = runtime(slot_config(&scratch.path().join("f"))).await;
+    let (a, b) = same_slot(&runtime.fleet);
+    let da = FleetRocksDb::for_key(&state, &a).await.unwrap();
+    let db = FleetRocksDb::for_key(&state, &b).await.unwrap();
+    assert_eq!(da.lease().key(), db.lease().key());
+    da.put("k", "a").await.unwrap();
+    assert_eq!(db.get("k").await.unwrap(), None);
+    db.put("k", "b").await.unwrap();
+    assert_eq!(da.get("k").await.unwrap(), Some(b"a".to_vec()));
+    let raw = da.lease().handle().get(tenant_prefix(&a)).await.unwrap();
+    assert_eq!(raw, None);
+    let stored = [tenant_prefix(&a), b"k".to_vec()].concat();
+    assert_eq!(da.lease().handle().get(stored).await.unwrap(), Some(b"a".to_vec()));
+    let page = db.scan().fetch().await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].key, b"k");
+    let err = FleetRocksDb::for_key(&state, "").await.unwrap_err();
+    assert!(matches!(err, FleetError::NoRoutingKey { .. }), "{err}");
+    drop((da, db));
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_delete_removes_the_database_in_tenant_mode() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (state, runtime) = runtime(fleet_config(&scratch.path().join("f"))).await;
+    let db = FleetRocksDb::for_key(&state, "acme").await.unwrap();
+    db.put("k", "v").await.unwrap();
+    drop(db);
+    let key = runtime.fleet.key_for("acme").unwrap();
+    assert!(runtime.fleet.exists(&key));
+    assert!(FleetRocksDb::delete_tenant(&state, "acme").await.unwrap());
+    assert!(!runtime.fleet.exists(&key));
+    assert!(!runtime.fleet.path_of(&key).exists());
+    assert!(!FleetRocksDb::delete_tenant(&state, "acme").await.unwrap());
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_delete_removes_only_the_tenant_keys_in_slot_mode() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (state, runtime) = runtime(slot_config(&scratch.path().join("f"))).await;
+    let (a, b) = same_slot(&runtime.fleet);
+    for tenant in [&a, &b] {
+        let db = FleetRocksDb::for_key(&state, tenant).await.unwrap();
+        for key in [&b""[..], b"k", b"\xFF", b"\xFF\xFF"] {
+            db.put(key, tenant.as_str()).await.unwrap();
+            db.cf("events").put(key, tenant.as_str()).await.unwrap();
+        }
+    }
+    assert!(FleetRocksDb::delete_tenant(&state, &a).await.unwrap());
+    let da = FleetRocksDb::for_key(&state, &a).await.unwrap();
+    assert!(da.scan().fetch().await.unwrap().entries.is_empty());
+    assert!(da.cf("events").scan().fetch().await.unwrap().entries.is_empty());
+    let db = FleetRocksDb::for_key(&state, &b).await.unwrap();
+    assert_eq!(db.scan().fetch().await.unwrap().entries.len(), 4);
+    assert_eq!(db.cf("events").scan().fetch().await.unwrap().entries.len(), 4);
+    assert!(runtime.fleet.exists(da.lease().key()));
+    drop((da, db));
+    assert!(!FleetRocksDb::delete_tenant(&state, &a).await.unwrap());
+    let err = FleetRocksDb::delete_tenant(&state, "").await.unwrap_err();
+    assert!(matches!(err, FleetError::NoRoutingKey { .. }), "{err}");
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_delete_needs_a_fleet() {
+    let state = AppState::for_test();
+    let err = FleetRocksDb::delete_tenant(&state, "acme").await.unwrap_err();
+    assert!(matches!(err, FleetError::NoFleet { .. }), "{err}");
+    let err = FleetRocksDb::for_key(&state, "acme").await.unwrap_err();
+    assert!(matches!(err, FleetError::NoFleet { .. }), "{err}");
+}
+
+/// Every file under `dir`.
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// The files of the manifest of `generation`: the file name and the holder.
+fn manifest(replicas: &Path, generation: &str) -> Vec<(String, String)> {
+    let path = walk(replicas)
+        .into_iter()
+        .find(|p| p.ends_with(format!("{generation}/manifest.json")))
+        .unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let path = f["path"].as_str().unwrap();
+            let name = path.rsplit('/').next().unwrap().to_owned();
+            (name, f["holder"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_generation_ships_only_the_new_files() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = Fixture {
+        replicated: true,
+        mode: FleetMode::Tenant,
+    };
+    let fleet = fixture
+        .fleet(fleet_config(&scratch.path().join("fleet")))
+        .await
+        .unwrap();
+    let key = key(&fleet, "acme");
+    let db = fleet.open(&key).await.unwrap();
+    for n in 0..64 {
+        db.handle().put(format!("bulk{n:04}"), vec![n; 4096]).await.unwrap();
+    }
+    let first = fleet.ship_now(&key).await.unwrap();
+    let first_id = first.generation.clone().unwrap();
+    db.handle().put("small", "x").await.unwrap();
+    let second = fleet.ship_now(&key).await.unwrap();
+    let second_id = second.generation.clone().unwrap();
+    drop(db);
+    fleet.close_all().await;
+
+    let replicas = scratch.path().join("replicas");
+    let old = manifest(&replicas, &first_id);
+    let new = manifest(&replicas, &second_id);
+    let old_ssts: Vec<&String> = old.iter().map(|(n, _)| n).filter(|n| n.ends_with(".sst")).collect();
+    assert!(!old_ssts.is_empty(), "{old:?}");
+    for sst in &old_ssts {
+        let holder = &new.iter().find(|(n, _)| n == *sst).unwrap().1;
+        assert_eq!(holder, &first_id, "{sst} shipped again");
+    }
+    let shipped: Vec<&String> = new.iter().filter(|(_, h)| *h == second_id).map(|(n, _)| n).collect();
+    assert_eq!(shipped.len(), second.shipped, "{shipped:?}");
+    assert!(shipped.iter().any(|n| n.ends_with(".sst")), "{shipped:?}");
+    for name in &shipped {
+        let new_sst = name.ends_with(".sst") && !old_ssts.contains(name);
+        let metadata = name.starts_with("MANIFEST-")
+            || name.starts_with("OPTIONS-")
+            || name.as_str() == "CURRENT"
+            || name.ends_with(".log");
+        assert!(new_sst || metadata, "{name} shipped again");
+    }
+    assert!(second.reused >= old_ssts.len(), "{second:?}");
+    assert!(second.bytes * 4 < first.bytes, "{first:?} {second:?}");
 }

@@ -884,3 +884,195 @@ async fn a_cursor_at_the_last_key_gives_an_empty_page() {
     assert!(page.entries.is_empty());
     assert_eq!(page.next, None);
 }
+
+#[cfg(feature = "fleet")]
+mod scope {
+    use super::*;
+
+    /// The prefix of a tenant: its bytes and `0xFF`.
+    fn prefix(tenant: &str) -> Vec<u8> {
+        [tenant.as_bytes(), &[0xFF]].concat()
+    }
+
+    fn scoped(db: &RocksDb, tenant: &str) -> RocksDb {
+        db.scoped(prefix(tenant))
+    }
+
+    /// Every key of a full scan in pages of `limit`.
+    async fn all_keys(db: &RocksDb, scan: impl Fn() -> Scan, limit: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let mut next = scan().limit(limit);
+            if let Some(cursor) = &cursor {
+                next = next.after(cursor);
+            }
+            let page = next.fetch().await.unwrap();
+            out.extend(page.entries.iter().map(|e| e.key.clone()));
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let _ = db;
+        out
+    }
+
+    #[tokio::test]
+    async fn a_tenant_sees_only_its_own_keys() {
+        let db = memory().await;
+        let (a, ab) = (scoped(&db, "a"), scoped(&db, "ab"));
+        a.put("k", "1").await.unwrap();
+        ab.put("k", "2").await.unwrap();
+        ab.cf("users").put_json("u", &1).await.unwrap();
+        assert_eq!(a.get("k").await.unwrap(), Some(b"1".to_vec()));
+        assert_eq!(ab.get("k").await.unwrap(), Some(b"2".to_vec()));
+        assert_eq!(db.get("k").await.unwrap(), None);
+        assert_eq!(db.get(b"a\xFFk").await.unwrap(), Some(b"1".to_vec()));
+        assert!(!a.cf("users").exists("u").await.unwrap());
+        assert_eq!(ab.cf("users").get_json::<u32>("u").await.unwrap(), Some(1));
+        a.delete("k").await.unwrap();
+        assert!(!a.exists("k").await.unwrap());
+        assert!(ab.exists("k").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_batch_writes_in_the_scope() {
+        let db = memory().await;
+        let a = scoped(&db, "a");
+        a.put("gone", "x").await.unwrap();
+        a.batch()
+            .put("x", "1")
+            .put_in("users", "y", "2")
+            .delete("gone")
+            .commit()
+            .await
+            .unwrap();
+        assert_eq!(db.get(b"a\xFFx").await.unwrap(), Some(b"1".to_vec()));
+        assert_eq!(db.cf("users").get(b"a\xFFy").await.unwrap(), Some(b"2".to_vec()));
+        assert_eq!(db.get(b"a\xFFgone").await.unwrap(), None);
+        assert_eq!(db.get("x").await.unwrap(), None);
+    }
+
+    /// Keys at the edges of a prefix range.
+    const EDGES: &[&[u8]] = &[b"", b"\x00", b"a", b"a\xFF", b"\xFE", b"\xFF", b"\xFF\xFF", b"\xFF\xFF\x00"];
+
+    #[tokio::test]
+    async fn scans_stay_in_the_prefix_at_the_prefix_ends() {
+        let db = memory().await;
+        let tenants = ["a", "ab", "a\u{0}", "b", "\u{7f}", "é"];
+        for tenant in tenants {
+            let scope = scoped(&db, tenant);
+            for key in EDGES {
+                scope.put(key, tenant).await.unwrap();
+                scope.cf("users").put(key, tenant).await.unwrap();
+            }
+        }
+        // Raw keys next to the prefix ranges, outside each tenant.
+        for raw in [&b"a"[..], b"a\xFE", b"ab", b"b\x00", b"\xFF", b"\xFF\xFF\xFF"] {
+            db.put(raw, "raw").await.unwrap();
+        }
+        let mut sorted: Vec<Vec<u8>> = EDGES.iter().map(|k| k.to_vec()).collect();
+        sorted.sort();
+        for tenant in tenants {
+            let scope = scoped(&db, tenant);
+            for limit in [1, 3, 1000] {
+                let keys = all_keys(&db, || scope.scan(), limit).await;
+                assert_eq!(keys, sorted, "{tenant:?} with limit {limit}");
+                let keys = all_keys(&db, || scope.cf("users").scan(), limit).await;
+                assert_eq!(keys, sorted, "{tenant:?} users with limit {limit}");
+            }
+            let page = scope.scan().fetch().await.unwrap();
+            assert!(page.entries.iter().all(|e| e.value == tenant.as_bytes()));
+            let high = scope.scan().prefix([0xFF]).fetch().await.unwrap();
+            let high: Vec<_> = high.entries.into_iter().map(|e| e.key).collect();
+            assert_eq!(high, [&b"\xFF"[..], b"\xFF\xFF", b"\xFF\xFF\x00"]);
+            let top = scope.scan().start([0xFF, 0xFF, 0xFF]).fetch().await.unwrap();
+            assert_eq!(top, Page::default(), "{tenant:?}");
+            let low = scope.scan().end([0x00]).fetch().await.unwrap();
+            let low: Vec<_> = low.entries.into_iter().map(|e| e.key).collect();
+            assert_eq!(low, [Vec::<u8>::new()]);
+            let after = scope.scan().after([0xFF, 0xFF, 0x00]).fetch().await.unwrap();
+            assert_eq!(after, Page::default(), "{tenant:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cursor_has_no_prefix() {
+        let db = memory().await;
+        let a = scoped(&db, "a");
+        fill(&a, &["k1", "k2"]).await;
+        let page = a.scan().limit(1).fetch().await.unwrap();
+        assert_eq!(keys(&page), ["k1"]);
+        assert_eq!(page.next.as_deref(), Some(&b"k1"[..]));
+    }
+
+    #[tokio::test]
+    async fn the_size_limits_use_the_key_without_the_prefix() {
+        let db = with(|c| {
+            c.max_key_bytes = 4;
+            c.max_scan_bytes = 8;
+        })
+        .await;
+        let scope = scoped(&db, "a-long-tenant");
+        scope.put("abcd", "1").await.unwrap();
+        let err = scope.put("abcde", "1").await.unwrap_err();
+        assert!(matches!(err, RocksDbError::KeyTooLarge { size: 5, .. }), "{err:?}");
+        scope.put("big", "123456789").await.unwrap();
+        let err = scope.scan().prefix("big").fetch().await.unwrap_err();
+        assert!(
+            matches!(&err, RocksDbError::EntryTooLarge { key, .. } if key == b"big"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scope_refuses_the_raw_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDb::open(file_config(&dir.path().join("db"))).await.unwrap();
+        let scope = scoped(&db, "a");
+        let err = scope.with_db(|_| Ok(())).await.unwrap_err();
+        assert!(matches!(err, RocksDbError::NotSupported { .. }), "{err:?}");
+        let err = scope.checkpoint(dir.path().join("copy")).await.unwrap_err();
+        assert!(matches!(err, RocksDbError::NotSupported { .. }), "{err:?}");
+        assert!(!dir.path().join("copy").exists());
+        assert!(db.with_db(|_| Ok(())).await.is_ok());
+        let text = format!("{scope:?}");
+        assert!(!text.contains("a\\u{ff}") && !text.contains("255"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn delete_scope_removes_only_the_tenant_keys() {
+        let db = memory().await;
+        let (a, ab) = (scoped(&db, "a"), scoped(&db, "ab"));
+        for scope in [&a, &ab] {
+            for key in EDGES {
+                scope.put(key, "v").await.unwrap();
+                scope.cf("users").put(key, "v").await.unwrap();
+            }
+        }
+        db.put("a", "raw").await.unwrap();
+        assert!(a.delete_scope().await.unwrap());
+        assert!(a.scan().fetch().await.unwrap().entries.is_empty());
+        assert!(a.cf("users").scan().fetch().await.unwrap().entries.is_empty());
+        assert_eq!(ab.scan().fetch().await.unwrap().entries.len(), EDGES.len());
+        assert_eq!(ab.cf("users").scan().fetch().await.unwrap().entries.len(), EDGES.len());
+        assert_eq!(db.get("a").await.unwrap(), Some(b"raw".to_vec()));
+        assert!(!a.delete_scope().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_scope_needs_a_scope_and_a_writable_database() {
+        let db = memory().await;
+        let err = db.delete_scope().await.unwrap_err();
+        assert!(matches!(err, RocksDbError::NotSupported { .. }), "{err:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        RocksDb::open(file_config(&path)).await.unwrap().close().await;
+        let mut config = file_config(&path);
+        config.access_mode = AccessMode::ReadOnly;
+        let read_only = RocksDb::open(config).await.unwrap();
+        let err = scoped(&read_only, "a").delete_scope().await.unwrap_err();
+        assert!(matches!(err, RocksDbError::ReadOnly), "{err:?}");
+    }
+}

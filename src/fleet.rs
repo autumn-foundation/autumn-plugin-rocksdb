@@ -17,9 +17,18 @@
 //!   the last snapshot gives the same files. A closed database is copied file by file, without
 //!   `LOCK` and the info logs.
 //! - `remove` deletes the database directory.
-//! - The ship mode is [`ShipMode::Generations`].
+//! - The ship mode is [`ShipMode::Generations`]. Core ships only files with a new content hash.
+//!   RocksDB never changes an SST file, so a small write ships its new SST files, the `MANIFEST` and the WAL.
+//! - All databases of one engine share one block cache and one write buffer manager.
+//!   `resident_bytes` is the memtables and the table readers of the database,
+//!   and an equal share of the shared cache.
 //! - [`RocksDbFleetPlugin`] reads `[rocksdb_fleet]`, makes the fleet and puts it in the app state.
 //!   [`FleetRocksDb`] is the extractor. It opens the database of the request tenant.
+//! - In slot mode, [`FleetRocksDb`] is a tenant scope. Each key gets the prefix
+//!   [`tenant_prefix`]: the tenant UTF-8 bytes and `0xFF`. UTF-8 never has `0xFF`,
+//!   so no tenant prefix starts another one. A scope refuses an empty tenant.
+//! - [`FleetRocksDb::delete_tenant`] deletes the database in tenant mode.
+//!   In slot mode, it deletes only the keys of the tenant prefix, in each user column family.
 //! - With `[rocksdb_fleet.ownership]`, the plugin claims its slot ranges before the first open.
 //! - The plugin closes idle databases, and closes all databases at shutdown. This runs in each role:
 //!   a role that opens a database must also close it.

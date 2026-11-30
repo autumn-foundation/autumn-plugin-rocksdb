@@ -125,7 +125,7 @@ Question: "How can we make this plugin fail?" Each answer gives a countermeasure
 
 ### In scope
 
-Ideas 1 to 24.
+Ideas 1 to 24. Ideas 30 and 32 are in scope through the Autumn fleet (feature `fleet`). See section 8.
 
 ### Out of scope
 
@@ -136,9 +136,9 @@ Ideas 1 to 24.
 | 27. Merge operators | A merge operator must be the same at each open. Add later if users ask. |
 | 28. Secondary instances | Few web apps need them. Add later if users ask. |
 | 29. Encryption at rest | The `rocksdb` crate does not expose it. Use disk encryption. |
-| 30. Replication | RocksDB is a local store. Use a server database for many nodes. |
 | 31. Admin endpoint | It is a security risk. `with_db` gives compaction and properties. |
-| 32. More than one database | The plugin name is fixed. Use column families. |
+
+Ideas 30 (replication) and 32 (more than one database) were out of scope. They are now in scope through the fleet. The fleet is the many-node layer: ownership, fencing, routing and restore from object storage. `RocksDbPlugin` still opens one database.
 
 ## 5. Architecture
 
@@ -155,6 +155,7 @@ Ideas 1 to 24.
 | `session` | glue | `RocksSessionStore`: the Autumn `SessionStore` backend. |
 | `plugin` | glue | `RocksDbPlugin`, the extractor and the metrics source. |
 | `health` | glue | The readiness check. |
+| `fleet` | glue | `RocksDbEngine`, `RocksDbFleetPlugin` and `FleetRocksDb` (feature `fleet`). |
 
 ## 6. TDD plan
 
@@ -192,3 +193,86 @@ These items stay out of scope for 0.1:
 | A call slot for the readiness check | The check reads in-memory properties and waits 1 second at most. |
 | A size limit for the cache | Each entry expires. The compaction filter removes it from disk. |
 | `put_json` in a batch, and a `Keyspace` argument for `put_in` | Encode the value first. Use the column family name. |
+
+## 8. Fleets
+
+The Autumn fleet gives one database for each tenant or slot. Autumn core does the keys, the paths, the opens, the eviction, the memory budget, the ownership, the fence and the shipping. The plugin gives the RocksDB engine. The design is Autumn ADR 0040 (fleet engine seams).
+
+### 8.1 Brainstorming
+
+1. `RocksDbEngine: FleetEngine`. It uses the fleet modes `tenant` and `slot`. It adds no mode.
+2. One block cache for all open databases.
+3. One write buffer manager for all memtables.
+4. `resident_bytes` reads the memtables, the table readers and a share of the shared cache.
+5. The identity and the epoch in the reserved column family `autumn_fleet`.
+6. `ShipMode::Generations`. A snapshot is a RocksDB checkpoint. SST files never change, so core ships only new SST files.
+7. A `FleetRocksDb` extractor over `autumn_web::fleet::resolve`.
+8. `FleetRocksDb::for_key` for jobs.
+9. In slot mode, each tenant has a key prefix. `Keyspace`, `Scan` and `Batch` add and remove the prefix.
+10. A tenant delete. Tenant mode removes the database. Slot mode removes the tenant keys only.
+11. Run the conformance kit in both modes.
+12. A takeover test on a new host with no volume.
+13. A test that a second generation ships only the new SST files.
+
+### 8.2 Reverse brainstorming
+
+| How to make it fail | Countermeasure |
+|---------------------|----------------|
+| Give each database its own block cache. Memory grows with the open count. | One shared LRU cache. One shared write buffer manager. |
+| Report a fixed memory size. The budget evicts the wrong count of databases. | Measure the memtables and the table readers of each database. Add an equal share of the shared cache. |
+| Set the budget below the shared cache. Stale cache blocks keep the total over the budget. The fleet closes each idle database. | The configuration refuses a budget at or below `shared_cache_bytes`. |
+| Let tenant `a` read the keys of tenant `ab` in one slot. | The prefix is the tenant UTF-8 bytes and `0xFF`. UTF-8 never has `0xFF`, so no prefix starts another prefix. |
+| Scan past the prefix end with a `0xFF` key or an `end` bound. | Each scan bound gets the prefix. The scan bounds stay in the prefix range. |
+| Return a cursor with the prefix. The next page then reads the wrong keys. | Remove the prefix from each returned key and cursor. |
+| Use `with_db` or `checkpoint` in a tenant scope. Both see the whole slot. | A tenant scope refuses them with `NotSupported`. |
+| Use an empty tenant. Its prefix `0xFF` has no prefix end. | `for_key` refuses an empty tenant. |
+| Delete the whole slot database for one tenant. | In slot mode, the tenant delete is a range delete over the tenant prefix. |
+| Change the slot hash and the prefix with two routing keys. | The extractor reads the routing key once. The same text gives the slot and the prefix. |
+| Ship changed bytes for unchanged data. | A checkpoint of unchanged data gives the same bytes. The kit checks it. |
+| Log a tenant key. | The plugin never logs keys. Error text has the error kind only. |
+
+### 8.3 Six thinking hats
+
+**White hat (facts).**
+
+- `FleetEngine` has `open`, `close`, `in_use`, `snapshot`, `remove`, `resident_bytes`, `ship_mode`, `exists` and `epoch_stamp`.
+- Core calls `resident_bytes` and `in_use` with its state lock held. They must be fast.
+- In `Generations` mode, core ships only files with a new SHA-256.
+- RocksDB never changes an SST file. A checkpoint flushes the memtables, then links the SST files.
+- `rocksdb::Cache` and `rocksdb::WriteBufferManager` are `Clone`, `Send` and `Sync`. Many databases can share them.
+- `autumn_web::fleet::resolve` gives `421` when another host owns the slot.
+- In slot mode, the lease key is the slot. It does not hold the tenant.
+
+**Red hat (feelings).**
+
+- A tenant that sees another tenant's data is the worst result.
+- Operators want one memory number for the whole fleet.
+
+**Black hat (risks).**
+
+- Stale blocks of a closed database stay in the shared cache until LRU removes them.
+- A range delete leaves the data in SST files until compaction, and in older generations until the prune.
+- The raw lease handle still sees the whole slot. It is an explicit escape hatch.
+
+**Yellow hat (benefits).**
+
+- The fleet bounds the memory of many databases.
+- A takeover needs no shared volume. The new host restores from generations.
+- Incremental shipping sends a small write as one small SST file.
+
+**Green hat (new ideas).**
+
+- `FleetRocksDb::delete_tenant` works in both modes with one call.
+- Run the conformance kit twice: once in tenant mode and once in slot mode.
+
+**Blue hat (process).**
+
+- Change each `# Contract` first. Then write the failing tests. Then write the code.
+- Cycles: shared memory, tenant scope, tenant delete, extractor, configuration, then the fleet tests (421, takeover, incremental shipping, kit in both modes).
+- Then review agents check the change from different angles.
+
+### 8.4 Decisions
+
+- The tenant prefix is `<tenant UTF-8 bytes>` and `0xFF`. The size limits apply to the user key, not to the stored key.
+- `[rocksdb_fleet]` gets `shared_cache_bytes` and `shared_write_buffer_bytes`. The old `resident_bytes` key is gone. `engine.block_cache_bytes` is refused.
+- `FleetRocksDb` has private fields. `lease()` gives the raw lease.
