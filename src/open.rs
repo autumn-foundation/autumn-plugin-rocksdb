@@ -10,7 +10,7 @@
 //! - Setup hooks run in order after the open. A failed hook stops the open.
 //! - On Unix, a new database directory and its new parents have mode `0700`.
 //! - With shared memory, each database uses the shared block cache and the shared write buffer manager.
-//!   The shared cache replaces `block_cache_bytes`.
+//!   The shared cache replaces `block_cache_bytes`. Memtable arena blocks are 64 KiB.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +41,9 @@ pub const SESSIONS_CF: &str = "autumn_sessions";
 
 /// The column family of the fleet identity: the key name and the epoch.
 pub const FLEET_CF: &str = "autumn_fleet";
+
+/// The memtable arena block size with shared memory. The default block is near 1 MiB.
+const SHARED_ARENA_BLOCK_BYTES: usize = 64 * 1024;
 
 /// The largest info log file of an in-memory database.
 const MEMORY_LOG_BYTES: usize = 1024 * 1024;
@@ -73,7 +76,7 @@ pub(crate) struct SharedMemory {
 impl SharedMemory {
     /// Makes an LRU block cache of `cache_bytes` and a write buffer manager of `write_buffer_bytes`.
     ///
-    /// The manager flushes memtables above its limit. It does not stall writes.
+    /// Above 7/8 of the limit, a write flushes a memtable of its own database. Writes do not stall.
     pub(crate) fn new(cache_bytes: usize, write_buffer_bytes: usize) -> Self {
         Self {
             cache: Cache::new_lru_cache(cache_bytes),
@@ -82,6 +85,7 @@ impl SharedMemory {
     }
 
     /// The bytes in the shared block cache.
+    #[cfg(test)]
     pub(crate) fn cache_usage(&self) -> usize {
         self.cache.get_usage()
     }
@@ -205,6 +209,8 @@ fn options(config: &RocksDbConfig, memory: Option<&SharedMemory>) -> Options {
     if let Some(memory) = memory {
         table.set_block_cache(&memory.cache);
         options.set_write_buffer_manager(&memory.write_buffers);
+        // Small arena blocks: each idle memtable then holds little of the shared limit.
+        options.set_arena_block_size(SHARED_ARENA_BLOCK_BYTES);
     } else if let Some(bytes) = config.block_cache_bytes {
         table.set_block_cache(&Cache::new_lru_cache(bytes));
     }

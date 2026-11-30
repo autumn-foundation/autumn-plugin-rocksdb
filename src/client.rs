@@ -21,9 +21,10 @@
 //!   It removes the prefix from each returned key and cursor. A scan never leaves the prefix range.
 //!   The size limits apply to the key without the prefix.
 //! - A tenant scope refuses [`RocksDb::with_db`] and [`RocksDb::checkpoint`] with [`RocksDbError::NotSupported`].
+//!   [`RocksDb::close`] does nothing in a tenant scope.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -61,6 +62,8 @@ struct Inner {
     metrics: Arc<Metrics>,
     shutting_down: AtomicBool,
     shutdown_done: OnceCell<()>,
+    /// The memtable bytes at the end of the last call. Only a fleet database counts them.
+    memtables: AtomicU64,
 }
 
 /// A handle to one column family.
@@ -196,6 +199,7 @@ impl RocksDb {
                 metrics,
                 shutting_down: AtomicBool::new(false),
                 shutdown_done: OnceCell::new(),
+                memtables: AtomicU64::new(0),
             }),
             scope: None,
         })
@@ -213,6 +217,8 @@ impl RocksDb {
     }
 
     /// Deletes each key of the scope in each user column family. One atomic write.
+    ///
+    /// The return value comes from a snapshot before the write.
     ///
     /// Returns `true` if a key was there. Compaction removes the data from disk later.
     ///
@@ -240,27 +246,27 @@ impl RocksDb {
             .collect();
         let sync = self.config().sync_writes;
         self.call(move |db| {
+            // The range delete covers each user column family. A put that races the check is deleted too.
+            let snapshot = db.snapshot();
             let mut found = false;
             let mut batch = WriteBatch::default();
             for name in &names {
                 let cf = handle(db, name)?;
                 let mut options = ReadOptions::default();
+                options.set_snapshot(&snapshot);
                 options.set_iterate_upper_bound(end.clone());
                 let mut keys = db.iterator_cf_opt(
                     cf,
                     options,
                     IteratorMode::From(&scope, rocksdb::Direction::Forward),
                 );
-                if keys.next().transpose()?.is_some() {
-                    found = true;
-                    batch.delete_range_cf(cf, &*scope, &end);
-                }
+                found |= keys.next().transpose()?.is_some();
+                batch.delete_range_cf(cf, &*scope, &end);
             }
-            if found {
-                let mut options = WriteOptions::default();
-                options.set_sync(sync);
-                db.write_opt(batch, &options)?;
-            }
+            drop(snapshot);
+            let mut options = WriteOptions::default();
+            options.set_sync(sync);
+            db.write_opt(batch, &options)?;
             Ok(found)
         })
         .await
@@ -415,7 +421,7 @@ impl RocksDb {
         self.check_unscoped("checkpoint in a tenant scope")?;
         if self.inner.config.is_in_memory() {
             return Err(RocksDbError::NotSupported {
-                operation: "checkpoint",
+                operation: "checkpoint of an in-memory database",
             });
         }
         let dir = dir.as_ref().to_path_buf();
@@ -583,7 +589,11 @@ impl RocksDb {
     ///
     /// The plugin calls it after Autumn drains the requests. A second call waits for the first one to end.
     /// A call that is still open after 5 seconds keeps the database open until it ends.
+    /// In a tenant scope, `close` does nothing: other tenants use the same database.
     pub async fn close(&self) {
+        if self.scope.is_some() {
+            return;
+        }
         let inner = &*self.inner;
         inner
             .shutdown_done
@@ -655,30 +665,15 @@ impl RocksDb {
         }
     }
 
-    /// The memtable and table reader bytes of each column family. `None` after a close.
+    /// The memtable bytes at the end of the last call. `None` after a close.
     ///
-    /// RocksDB keeps these properties in memory. It runs on the caller thread.
+    /// It reads one atomic value. It calls no RocksDB function.
     #[cfg(feature = "fleet")]
     pub(crate) fn memory_bytes(&self) -> Option<u64> {
-        const PROPERTIES: [&str; 2] = [
-            "rocksdb.size-all-mem-tables",
-            "rocksdb.estimate-table-readers-mem",
-        ];
-        let db = self.database()?;
-        let total = self
-            .inner
-            .column_families
-            .iter()
-            .filter_map(|name| db.cf_handle(name))
-            .flat_map(|cf| PROPERTIES.map(|name| (cf, name)))
-            .map(|(cf, name)| {
-                db.property_int_value_cf(cf, name)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0)
-            })
-            .fold(0_u64, u64::saturating_add);
-        Some(total)
+        if self.is_closed() {
+            return None;
+        }
+        Some(self.inner.memtables.load(Ordering::Acquire))
     }
 
     /// Returns `true` while a call runs.
@@ -740,6 +735,7 @@ impl RocksDb {
         let db = self.database().ok_or(RocksDbError::ShuttingDown)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let skip = Arc::clone(&cancelled);
+        let track = inner.config.fleet_identity.then(|| Arc::clone(&self.inner));
         // The permit moves into the task. The slot stays taken until RocksDB returns.
         let mut task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -747,7 +743,14 @@ impl RocksDb {
             if skip.load(Ordering::Acquire) {
                 return Err(RocksDbError::Timeout { timeout });
             }
-            work(&db)
+            let result = work(&db);
+            if let Some(inner) = track {
+                inner.memtables.store(
+                    memtable_bytes(&db, &inner.column_families),
+                    Ordering::Release,
+                );
+            }
+            result
         });
         match tokio::time::timeout_at(deadline, &mut task).await {
             Ok(Ok(result)) => result,
@@ -1165,6 +1168,20 @@ fn read_page(
         });
     }
     Ok(page)
+}
+
+/// The memtable bytes of each column family. RocksDB keeps the value in memory.
+fn memtable_bytes(db: &Database, names: &[String]) -> u64 {
+    names
+        .iter()
+        .filter_map(|name| db.cf_handle(name))
+        .map(|cf| {
+            db.property_int_value_cf(cf, "rocksdb.size-all-mem-tables")
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        })
+        .fold(0_u64, u64::saturating_add)
 }
 
 /// Flushes the write-ahead log and the memtables of each column family.

@@ -138,7 +138,7 @@ Ideas 1 to 24. Ideas 30 and 32 are in scope through the Autumn fleet (feature `f
 | 29. Encryption at rest | The `rocksdb` crate does not expose it. Use disk encryption. |
 | 31. Admin endpoint | It is a security risk. `with_db` gives compaction and properties. |
 
-Ideas 30 (replication) and 32 (more than one database) were out of scope. They are now in scope through the fleet. The fleet is the many-node layer: ownership, fencing, routing and restore from object storage. `RocksDbPlugin` still opens one database.
+Ideas 30 (replication) and 32 (more than one database) are in scope through the fleet. The fleet is the many-node layer: ownership, fencing, routing and restore from object storage. `RocksDbPlugin` still opens one database.
 
 ## 5. Architecture
 
@@ -203,7 +203,7 @@ The Autumn fleet gives one database for each tenant or slot. Autumn core does th
 1. `RocksDbEngine: FleetEngine`. It uses the fleet modes `tenant` and `slot`. It adds no mode.
 2. One block cache for all open databases.
 3. One write buffer manager for all memtables.
-4. `resident_bytes` reads the memtables, the table readers and a share of the shared cache.
+4. `FleetEngine::resident_bytes` reports the memtables of each database.
 5. The identity and the epoch in the reserved column family `autumn_fleet`.
 6. `ShipMode::Generations`. A snapshot is a RocksDB checkpoint. SST files never change, so core ships only new SST files.
 7. A `FleetRocksDb` extractor over `autumn_web::fleet::resolve`.
@@ -219,8 +219,10 @@ The Autumn fleet gives one database for each tenant or slot. Autumn core does th
 | How to make it fail | Countermeasure |
 |---------------------|----------------|
 | Give each database its own block cache. Memory grows with the open count. | One shared LRU cache. One shared write buffer manager. |
-| Report a fixed memory size. The budget evicts the wrong count of databases. | Measure the memtables and the table readers of each database. Add an equal share of the shared cache. |
-| Set the budget below the shared cache. Stale cache blocks keep the total over the budget. The fleet closes each idle database. | The configuration refuses a budget at or below `shared_cache_bytes`. |
+| Report a fixed memory size. The budget evicts the wrong count of databases. | Report the memtable bytes of each database. A close frees them. |
+| Count the shared cache in the budget. A close does not free cached blocks, so the fleet closes each idle database. | The shared cache has a fixed size. The budget counts only the memtables. |
+| Close the slot database from one tenant scope. | `close` does nothing in a scope. |
+| Open a slot database of 0.4. Its keys have no tenant prefix and can fall into a scope. | A layout stamp. A slot database with keys and no stamp does not open. |
 | Let tenant `a` read the keys of tenant `ab` in one slot. | The prefix is the tenant UTF-8 bytes and `0xFF`. UTF-8 never has `0xFF`, so no prefix starts another prefix. |
 | Scan past the prefix end with a `0xFF` key or an `end` bound. | Each scan bound gets the prefix. The scan bounds stay in the prefix range. |
 | Return a cursor with the prefix. The next page then reads the wrong keys. | Remove the prefix from each returned key and cursor. |
@@ -252,7 +254,7 @@ The Autumn fleet gives one database for each tenant or slot. Autumn core does th
 
 - Stale blocks of a closed database stay in the shared cache until LRU removes them.
 - A range delete leaves the data in SST files until compaction, and in older generations until the prune.
-- The raw lease handle still sees the whole slot. It is an explicit escape hatch.
+- One shared write buffer manager flushes the writing database. Many busy tenants then make small data files.
 
 **Yellow hat (benefits).**
 
@@ -269,10 +271,23 @@ The Autumn fleet gives one database for each tenant or slot. Autumn core does th
 
 - Change each `# Contract` first. Then write the failing tests. Then write the code.
 - Cycles: shared memory, tenant scope, tenant delete, extractor, configuration, then the fleet tests (421, takeover, incremental shipping, kit in both modes).
-- Then review agents check the change from different angles.
+- Then review agents check the change for correctness, security, RocksDB semantics and test quality.
 
 ### 8.4 Decisions
 
 - The tenant prefix is `<tenant UTF-8 bytes>` and `0xFF`. The size limits apply to the user key, not to the stored key.
 - `[rocksdb_fleet]` gets `shared_cache_bytes` and `shared_write_buffer_bytes`. The old `resident_bytes` key is gone. `engine.block_cache_bytes` is refused.
-- `FleetRocksDb` has private fields. `lease()` gives the raw lease.
+- `FleetRocksDb` has private fields. It gives `key`, `epoch` and `shard_lease`, but no handle to the whole slot.
+- `resident_bytes` is the memtable bytes at the end of the last call. Core reads it under its state lock, so it reads one atomic value.
+- A slot database gets a layout stamp. A slot database of 0.4 with keys does not open.
+
+### 8.5 Review
+
+Four review agents read the change. Each finding got a test first, then a fix.
+
+| Angle | Main findings | Fixes |
+|-------|---------------|-------|
+| Correctness | Property reads under the core lock. A race in `delete_scope`. A missing slot database was made by a delete. | A cached memtable value. A range delete in each user column family. `delete_tenant` checks that the database exists. |
+| Security | `close` in a scope closed the slot for all tenants. `lease()` gave the whole slot. Keys of 0.4 could fall in a tenant scope. | `close` does nothing in a scope. `lease()` is gone. The layout stamp. |
+| RocksDB | Stale cache blocks kept the budget full. Large arena blocks filled the shared write buffer limit. A closed copy kept old `OPTIONS` files. | The cache does not count. 64 KiB arena blocks. Only the newest `OPTIONS` file. |
+| Tests and docs | A weak shipping test. No test for the override and the README config. | Values that do not compress. New tests. |

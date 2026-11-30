@@ -36,7 +36,7 @@ The MSRV is 1.97. The first build compiles RocksDB from C++ source. It takes 10 
 | `session` | glue | `RocksSessionStore`: the Autumn `SessionStore` backend. |
 | `plugin` | glue | `RocksDbPlugin`, the extractor and the metrics source. |
 | `health` | glue | The readiness check. |
-| `fleet` | glue | `RocksDbEngine`, `RocksDbFleetPlugin` and `FleetRocksDb` (feature `fleet`): one database for each tenant or slot. Shared memory, tenant scopes in slot mode. |
+| `fleet` | glue | `RocksDbEngine`, `RocksDbFleetPlugin` and `FleetRocksDb` (feature `fleet`): one database for each tenant or slot. The databases share memory. In slot mode, each tenant has a key scope. |
 
 Each module has a `# Contract` doc section. Change the contract first. Then change the tests. Then change the code.
 

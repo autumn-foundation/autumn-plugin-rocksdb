@@ -121,11 +121,11 @@ fn config_errors_convert() {
 #[test]
 fn not_supported_names_the_operation() {
     let err = RocksDbError::NotSupported {
-        operation: "checkpoint",
+        operation: "checkpoint of an in-memory database",
     };
     assert_eq!(
         err.to_string(),
-        "checkpoint is not supported for an in-memory database"
+        "checkpoint of an in-memory database is not supported"
     );
 }
 

@@ -11,17 +11,20 @@
 //!   RocksDB lets one process open a database for writes, so the check and the stamp are atomic.
 //! - `open` refuses a database of another key ([`FleetError::Misplaced`]) and a newer epoch
 //!   ([`FleetError::NewerEpoch`]). It never lowers the stamp.
+//! - A slot database also gets the layout stamp: its keys have tenant prefixes. `open` refuses a slot
+//!   database with keys and no layout stamp ([`FleetError::Unavailable`]). An older version wrote it.
 //! - `close` refuses new calls and flushes the memtables. RocksDB closes the database when the
 //!   last open call ends.
 //! - `snapshot` makes a RocksDB checkpoint, `dir/<directory name>`. A database with no write since
 //!   the last snapshot gives the same files. A closed database is copied file by file, without
-//!   `LOCK` and the info logs.
+//!   `LOCK`, the info logs and the older `OPTIONS` files.
 //! - `remove` deletes the database directory.
 //! - The ship mode is [`ShipMode::Generations`]. Core ships only files with a new content hash.
-//!   RocksDB never changes an SST file, so a small write ships its new SST files, the `MANIFEST` and the WAL.
+//!   RocksDB never changes an SST file. A small write ships its new SST files and the `MANIFEST`.
+//!   A compaction or a new open also ships the files it writes.
 //! - All databases of one engine share one block cache and one write buffer manager.
-//!   `resident_bytes` is the memtables and the table readers of the database,
-//!   and an equal share of the shared cache.
+//!   `resident_bytes` is the memtable bytes at the end of the last call. It calls no RocksDB function.
+//!   The shared cache has a fixed size and does not count.
 //! - [`RocksDbFleetPlugin`] reads `[rocksdb_fleet]`, makes the fleet and puts it in the app state.
 //!   [`FleetRocksDb`] is the extractor. It opens the database of the request tenant.
 //! - In slot mode, [`FleetRocksDb`] is a tenant scope. Each key gets the prefix
@@ -35,7 +38,6 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -82,9 +84,36 @@ const NAME_KEY: &[u8] = b"name";
 /// The identity key of the epoch, a big-endian `u64`.
 const EPOCH_KEY: &[u8] = b"epoch";
 
-/// Files that a copy of a closed database leaves out.
-fn skipped(name: &str) -> bool {
-    name == "LOCK" || name == "LOG" || name.starts_with("LOG.old")
+/// The identity key of the key layout of a slot database.
+const LAYOUT_KEY: &[u8] = b"layout";
+
+/// The layout stamp: each user key starts with [`tenant_prefix`].
+const SLOT_LAYOUT: &[u8] = b"tenant-prefix-1";
+
+/// The most data files that a read of the epoch stamp opens.
+const EPOCH_STAMP_OPEN_FILES: i32 = 16;
+
+/// The name start of a RocksDB options file.
+const OPTIONS_PREFIX: &str = "OPTIONS-";
+
+/// Files that a copy of a closed database leaves out. `newest_options` is the `OPTIONS` file to keep.
+fn skipped(name: &str, newest_options: Option<&str>) -> bool {
+    name == "LOCK"
+        || name == "LOG"
+        || name.starts_with("LOG.old")
+        || (name.starts_with(OPTIONS_PREFIX) && Some(name) != newest_options)
+}
+
+/// The `OPTIONS` file with the highest number. A checkpoint keeps only this one.
+fn newest_options(names: &[String]) -> Option<&str> {
+    names
+        .iter()
+        .filter_map(|name| {
+            let number = name.strip_prefix(OPTIONS_PREFIX)?.parse::<u64>().ok()?;
+            Some((number, name.as_str()))
+        })
+        .max()
+        .map(|(_, name)| name)
 }
 
 /// The key prefix of `tenant` in a slot mode database: the tenant UTF-8 bytes and `0xFF`.
@@ -108,8 +137,6 @@ pub struct RocksDbEngine {
     shared_write_buffer_bytes: usize,
     /// The shared cache and write buffer manager. The first open makes them.
     memory: OnceLock<SharedMemory>,
-    /// The count of open databases. Each one gets an equal share of the cache.
-    open: AtomicUsize,
 }
 
 impl RocksDbEngine {
@@ -126,7 +153,6 @@ impl RocksDbEngine {
             shared_cache_bytes: DEFAULT_SHARED_CACHE_BYTES,
             shared_write_buffer_bytes: DEFAULT_SHARED_WRITE_BUFFER_BYTES,
             memory: OnceLock::new(),
-            open: AtomicUsize::new(0),
         }
     }
 
@@ -144,7 +170,9 @@ impl RocksDbEngine {
         self
     }
 
-    /// Sets the memtable limit of all databases together. Above it, RocksDB flushes memtables.
+    /// Sets the memtable limit of all databases together.
+    ///
+    /// Above 7/8 of the limit, each write flushes a memtable of its own database.
     #[must_use]
     pub const fn shared_write_buffer_bytes(mut self, bytes: usize) -> Self {
         self.shared_write_buffer_bytes = bytes;
@@ -228,17 +256,47 @@ fn read_identity(db: &Database) -> Result<Option<(String, u64)>, RocksDbError> {
     Ok(Some((String::from_utf8_lossy(&name).into_owned(), epoch)))
 }
 
-/// Checks and writes the key and the epoch.
-fn stamp(db: &Database, name: &str, epoch: u64) -> Result<Result<(), FleetError>, RocksDbError> {
+/// Returns `true` if a user column family in `names` has a key.
+fn has_user_keys(db: &Database, names: &[String]) -> Result<bool, RocksDbError> {
+    for name in names
+        .iter()
+        .filter(|n| !n.starts_with(crate::config::RESERVED_PREFIX))
+    {
+        if let Some(cf) = db.cf_handle(name)
+            && db
+                .iterator_cf(cf, rocksdb::IteratorMode::Start)
+                .next()
+                .transpose()?
+                .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks and writes the key, the epoch and, for a slot database, the layout.
+///
+/// `names` are the open column families. A slot database with user keys and no layout stamp is refused.
+fn stamp(
+    db: &Database,
+    name: &str,
+    epoch: u64,
+    slot: bool,
+    names: &[String],
+) -> Result<Result<(), FleetError>, RocksDbError> {
     let cf = db
         .cf_handle(FLEET_CF)
         .ok_or_else(|| RocksDbError::UnknownColumnFamily {
             name: FLEET_CF.to_owned(),
         })?;
-    let write = |with_name: bool| -> Result<(), RocksDbError> {
+    let write = |with_name: bool, with_layout: bool| -> Result<(), RocksDbError> {
         let mut batch = WriteBatch::default();
         if with_name {
             batch.put_cf(cf, NAME_KEY, name.as_bytes());
+        }
+        if with_layout {
+            batch.put_cf(cf, LAYOUT_KEY, SLOT_LAYOUT);
         }
         batch.put_cf(cf, EPOCH_KEY, epoch.to_be_bytes());
         let mut options = WriteOptions::default();
@@ -247,7 +305,7 @@ fn stamp(db: &Database, name: &str, epoch: u64) -> Result<Result<(), FleetError>
         Ok(())
     };
     let Some((found, stamp)) = read_identity(db)? else {
-        write(true)?;
+        write(true, slot)?;
         return Ok(Ok(()));
     };
     if found != name {
@@ -263,8 +321,17 @@ fn stamp(db: &Database, name: &str, epoch: u64) -> Result<Result<(), FleetError>
             found: stamp,
         }));
     }
-    if epoch > stamp {
-        write(false)?;
+    let needs_layout = slot && db.get_cf(cf, LAYOUT_KEY)?.is_none();
+    if needs_layout && has_user_keys(db, names)? {
+        return Ok(Err(FleetError::Unavailable {
+            name: name.to_owned(),
+            detail: "the slot database has keys without a tenant prefix. \
+                     Move each key under its tenant prefix first"
+                .to_owned(),
+        }));
+    }
+    if epoch > stamp || needs_layout {
+        write(false, needs_layout)?;
     }
     Ok(Ok(()))
 }
@@ -273,13 +340,16 @@ fn stamp(db: &Database, name: &str, epoch: u64) -> Result<Result<(), FleetError>
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir(to)?;
     crate::open::make_private(to)?;
+    let mut files = Vec::new();
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        let name = entry.file_name();
-        if !entry.file_type()?.is_file() || skipped(&name.to_string_lossy()) {
-            continue;
+        if entry.file_type()?.is_file() {
+            files.push(entry.file_name().to_string_lossy().into_owned());
         }
-        std::fs::copy(entry.path(), to.join(name))?;
+    }
+    let newest = newest_options(&files);
+    for name in files.iter().filter(|name| !skipped(name, newest)) {
+        std::fs::copy(from.join(name), to.join(name))?;
     }
     Ok(())
 }
@@ -313,8 +383,10 @@ impl FleetEngine for RocksDbEngine {
         .map_err(engine_error("open database"))?;
         let name = key.name();
         let epoch = epoch.map_or(0, FencingToken::get);
+        let slot = matches!(key, FleetDbKey::Slot(_));
+        let names = db.column_families().to_vec();
         let stamped = db
-            .internal(move |db| stamp(db, &name, epoch))
+            .internal(move |db| stamp(db, &name, epoch, slot, &names))
             .await
             .map_err(engine_error("stamp database"))
             .and_then(|stamped| stamped);
@@ -322,18 +394,11 @@ impl FleetEngine for RocksDbEngine {
             db.close_now();
             return Err(err);
         }
-        self.open.fetch_add(1, Ordering::AcqRel);
         Ok(db)
     }
 
     fn close(&self, handle: &RocksDb) {
-        if handle.is_closed() {
-            return;
-        }
         handle.close_now();
-        let _ = self
-            .open
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     }
 
     fn in_use(&self, handle: &RocksDb) -> bool {
@@ -378,12 +443,7 @@ impl FleetEngine for RocksDbEngine {
     }
 
     fn resident_bytes(&self, handle: &RocksDb) -> u64 {
-        let Some(own) = handle.memory_bytes() else {
-            return 0;
-        };
-        let open = self.open.load(Ordering::Acquire).max(1);
-        let share = self.memory().cache_usage() / open;
-        own.saturating_add(u64::try_from(share).unwrap_or(u64::MAX))
+        handle.memory_bytes().unwrap_or(0)
     }
 
     fn ship_mode(&self) -> ShipMode {
@@ -401,11 +461,14 @@ impl FleetEngine for RocksDbEngine {
             return Ok(None);
         }
         let read = || -> Result<Option<u64>, RocksDbError> {
-            let options = Options::default();
+            let mut options = Options::default();
+            // Open few data files: the stamp is in one small column family.
+            options.set_max_open_files(EPOCH_STAMP_OPEN_FILES);
             let names = Database::list_cf(&options, path)?;
             if !names.iter().any(|n| n == FLEET_CF) {
                 return Ok(None);
             }
+            let names = [rocksdb::DEFAULT_COLUMN_FAMILY_NAME, FLEET_CF];
             let db = Database::open_cf_for_read_only(&options, path, names, false)?;
             Ok(read_identity(&db)?.map(|(_, epoch)| epoch))
         };
@@ -455,6 +518,10 @@ impl FleetRocksDb {
     pub async fn delete_tenant(state: &AppState, tenant: &str) -> Result<bool, FleetError> {
         let fleet = fleet_of(state)?;
         if fleet.mode() == FleetMode::Slot {
+            // Do not make a missing slot database only to delete nothing.
+            if !tenant.is_empty() && !fleet.exists(&fleet.key_for(tenant)?) {
+                return Ok(false);
+            }
             let db = Self::for_key(state, tenant).await?;
             return db
                 .db
@@ -466,10 +533,22 @@ impl FleetRocksDb {
         fleet.delete(&key).await
     }
 
-    /// The fleet lease. Its handle is the whole database, not the tenant scope.
+    /// The fleet database key: a tenant or a slot.
     #[must_use]
-    pub const fn lease(&self) -> &FleetLease<RocksDbEngine> {
-        &self.lease
+    pub const fn key(&self) -> &FleetDbKey {
+        self.lease.key()
+    }
+
+    /// The ownership epoch of the open. `None` without ownership.
+    #[must_use]
+    pub const fn epoch(&self) -> Option<FencingToken> {
+        self.lease.epoch()
+    }
+
+    /// A lease for work that outlives this value. The database stays open while it lives.
+    #[must_use]
+    pub fn shard_lease(&self) -> autumn_web::sharding::ShardLease {
+        self.lease.lease()
     }
 
     /// Makes the value of `lease`. A slot database gets the scope of `tenant`.
@@ -481,6 +560,39 @@ impl FleetRocksDb {
         };
         Self { lease, db }
     }
+}
+
+/// The routing key of a request, read once. The same text gives the slot and the prefix.
+///
+/// The order is that of `autumn_web::fleet::resolve`: the `ShardKeyOverride`, then the tenant.
+/// The `Tenant` extractor also reads the custom domains of the app.
+async fn routing_key(
+    parts: &mut http::request::Parts,
+    state: &AppState,
+) -> Result<String, FleetError> {
+    if let Some(key) = parts
+        .extensions
+        .get::<autumn_web::sharding::ShardKeyOverride>()
+    {
+        return Ok(key.0.clone());
+    }
+    if state
+        .extension::<autumn_web::config::AutumnConfig>()
+        .is_none()
+    {
+        return Err(FleetError::Unavailable {
+            name: "unknown".to_owned(),
+            detail: "the app state has no config".to_owned(),
+        });
+    }
+    <autumn_web::tenancy::Tenant as axum::extract::FromRequestParts<AppState>>::from_request_parts(
+        parts, state,
+    )
+    .await
+    .map(|tenant| tenant.0)
+    .map_err(|err| FleetError::NoRoutingKey {
+        detail: err.to_string(),
+    })
 }
 
 /// The fleet of the app.
@@ -512,19 +624,7 @@ impl axum::extract::FromRequestParts<AppState> for FleetRocksDb {
                 lease,
             });
         }
-        // Read the routing key once. The same text gives the slot and the prefix.
-        let tenant = match parts
-            .extensions
-            .get::<autumn_web::sharding::ShardKeyOverride>()
-        {
-            Some(key) => key.0.clone(),
-            None => {
-                autumn_web::tenancy::Tenant::from_request_parts(parts, state)
-                    .await?
-                    .0
-            }
-        };
-        Ok(Self::for_key(state, &tenant).await?)
+        Ok(Self::for_key(state, &routing_key(parts, state).await?).await?)
     }
 }
 
@@ -636,28 +736,41 @@ impl RocksDbFleetConfig {
             }
             Some(_) => return Err(ConfigError(format!("{section}.engine must be a table"))),
         };
-        let mut whole = |key: &str, default: u64| {
+        if table.contains_key("resident_bytes") {
+            return Err(ConfigError(format!(
+                "{section}.resident_bytes is gone: the engine measures the memtables. Remove the key"
+            )));
+        }
+        let mut whole = |key: &str, default: u64, rule: &str| {
             table.remove(key).map_or(Ok(default), |value| {
                 value
                     .as_integer()
                     .and_then(|v| u64::try_from(v).ok())
-                    .ok_or_else(|| bad(key, &"must be a whole number"))
+                    .ok_or_else(|| bad(key, &rule))
             })
         };
-        let ship_every =
-            Duration::from_secs(whole("ship_every_secs", DEFAULT_SHIP_EVERY.as_secs())?);
+        let ship_every = Duration::from_secs(whole(
+            "ship_every_secs",
+            DEFAULT_SHIP_EVERY.as_secs(),
+            "must be a whole number of seconds",
+        )?);
         let bytes = |key: &str, value: u64| {
             usize::try_from(value).map_err(|_| bad(key, &"is too large for this platform"))
         };
         let shared_cache_bytes = bytes(
             "shared_cache_bytes",
-            whole("shared_cache_bytes", DEFAULT_SHARED_CACHE_BYTES as u64)?,
+            whole(
+                "shared_cache_bytes",
+                DEFAULT_SHARED_CACHE_BYTES as u64,
+                "must be a whole number",
+            )?,
         )?;
         let shared_write_buffer_bytes = bytes(
             "shared_write_buffer_bytes",
             whole(
                 "shared_write_buffer_bytes",
                 DEFAULT_SHARED_WRITE_BUFFER_BYTES as u64,
+                "must be a whole number",
             )?,
         )?;
         let fleet: DatabaseFleetConfig = toml::Value::Table(table)
@@ -695,10 +808,12 @@ impl RocksDbFleetConfig {
             return fail("shared_write_buffer_bytes", "must be 1 or more");
         }
         let budget = self.fleet.max_resident_bytes;
-        if budget > 0 && u64::try_from(self.shared_cache_bytes).is_ok_and(|cache| budget <= cache) {
+        if budget > 0
+            && u64::try_from(self.shared_write_buffer_bytes).is_ok_and(|limit| budget < limit)
+        {
             return fail(
                 "max_resident_bytes",
-                "must be larger than `shared_cache_bytes`: the shared cache counts against the budget",
+                "must be 0 or at least `shared_write_buffer_bytes`: the budget counts the memtables",
             );
         }
         if self.engine.block_cache_bytes.is_some() {

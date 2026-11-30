@@ -553,7 +553,7 @@ async fn an_in_memory_database_has_no_checkpoint() {
     assert_eq!(
         db.checkpoint("/tmp/never").await.unwrap_err(),
         RocksDbError::NotSupported {
-            operation: "checkpoint"
+            operation: "checkpoint of an in-memory database"
         }
     );
 }
@@ -899,7 +899,7 @@ mod scope {
     }
 
     /// Every key of a full scan in pages of `limit`.
-    async fn all_keys(db: &RocksDb, scan: impl Fn() -> Scan, limit: usize) -> Vec<Vec<u8>> {
+    async fn all_keys(scan: impl Fn() -> Scan, limit: usize) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mut cursor: Option<Vec<u8>> = None;
         loop {
@@ -914,7 +914,6 @@ mod scope {
                 None => break,
             }
         }
-        let _ = db;
         out
     }
 
@@ -996,9 +995,9 @@ mod scope {
         for tenant in tenants {
             let scope = scoped(&db, tenant);
             for limit in [1, 3, 1000] {
-                let keys = all_keys(&db, || scope.scan(), limit).await;
+                let keys = all_keys(|| scope.scan(), limit).await;
                 assert_eq!(keys, sorted, "{tenant:?} with limit {limit}");
-                let keys = all_keys(&db, || scope.cf("users").scan(), limit).await;
+                let keys = all_keys(|| scope.cf("users").scan(), limit).await;
                 assert_eq!(keys, sorted, "{tenant:?} users with limit {limit}");
             }
             let page = scope.scan().fetch().await.unwrap();
@@ -1050,6 +1049,10 @@ mod scope {
             matches!(err, RocksDbError::KeyTooLarge { size: 5, .. }),
             "{err:?}"
         );
+        // The stored key is longer than the byte limit. The user key and the value fit.
+        scope.put("ab", "123456").await.unwrap();
+        let page = scope.scan().prefix("ab").fetch().await.unwrap();
+        assert_eq!(keys(&page), ["ab"]);
         scope.put("big", "123456789").await.unwrap();
         let err = scope.scan().prefix("big").fetch().await.unwrap_err();
         assert!(
@@ -1067,6 +1070,10 @@ mod scope {
         let scope = scoped(&db, "a");
         let err = scope.with_db(|_| Ok(())).await.unwrap_err();
         assert!(matches!(err, RocksDbError::NotSupported { .. }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "with_db in a tenant scope is not supported"
+        );
         let err = scope.checkpoint(dir.path().join("copy")).await.unwrap_err();
         assert!(matches!(err, RocksDbError::NotSupported { .. }), "{err:?}");
         assert!(!dir.path().join("copy").exists());
@@ -1076,6 +1083,20 @@ mod scope {
             !text.contains("a\\u{ff}") && !text.contains("255"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn close_in_a_scope_does_nothing() {
+        let db = memory().await;
+        let scope = scoped(&db, "a");
+        scope.close().await;
+        scope.put("k", "v").await.unwrap();
+        assert_eq!(scope.get("k").await.unwrap(), Some(b"v".to_vec()));
+        db.close().await;
+        assert!(matches!(
+            scope.get("k").await,
+            Err(RocksDbError::ShuttingDown)
+        ));
     }
 
     #[tokio::test]

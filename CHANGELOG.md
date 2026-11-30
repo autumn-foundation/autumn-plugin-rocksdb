@@ -4,18 +4,33 @@
 
 ### Changed
 
-- **Breaking:** `[rocksdb_fleet]` has no `resident_bytes` key and refuses
-  `engine.block_cache_bytes`. `RocksDbEngine::resident_bytes` and
-  `DEFAULT_RESIDENT_BYTES` are gone. The engine measures the memory of each
+- **Breaking:** In slot mode, each key of `FleetRocksDb` gets the prefix
+  `tenant_prefix(tenant)`. A slot database of 0.4 has keys without the prefix.
+  The fleet refuses to open it if it has keys. To upgrade, read the data with
+  0.4, delete the slot databases, and write the data again.
+- **Breaking:** `[rocksdb_fleet]` refuses `resident_bytes` and
+  `engine.block_cache_bytes`. The field `RocksDbFleetConfig::resident_bytes`, the
+  builder `RocksDbEngine::resident_bytes(bytes)` and `DEFAULT_RESIDENT_BYTES`
+  are gone. `resident_bytes` of the engine is now the memtable bytes of the
   database.
-- **Breaking:** `FleetRocksDb` has private fields. Use `FleetRocksDb::lease`.
+- **Breaking:** `max_resident_bytes` must be 0 or at least
+  `shared_write_buffer_bytes`.
+- **Breaking:** `FleetRocksDb` has private fields. Use `key`, `epoch` and
+  `shard_lease`.
+- **Breaking:** The text of `RocksDbError::NotSupported` is
+  "`<operation>` is not supported".
+- A copy of a closed fleet database keeps only the newest `OPTIONS` file.
+- `epoch_stamp` opens only the `default` and `autumn_fleet` column families.
 
 ### Added
 
 - All databases of a fleet share one block cache and one write buffer manager:
-  the keys `shared_cache_bytes` and `shared_write_buffer_bytes`.
+  the keys `shared_cache_bytes` and `shared_write_buffer_bytes`, the builders
+  `RocksDbEngine::shared_cache_bytes` and `shared_write_buffer_bytes`, and the
+  constants `DEFAULT_SHARED_CACHE_BYTES` and `DEFAULT_SHARED_WRITE_BUFFER_BYTES`.
 - In slot mode, `FleetRocksDb` is a tenant scope. Each key gets
   `tenant_prefix(tenant)`. Scans never read the keys of another tenant.
+  `close` does nothing in a scope.
 - `FleetRocksDb::delete_tenant`: tenant mode deletes the database. Slot mode
   deletes only the tenant keys.
 - Tests: the fleet kit in slot mode, the `421` of a non-owner, a takeover with

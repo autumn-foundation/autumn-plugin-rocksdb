@@ -255,6 +255,20 @@ async fn a_closed_database_snapshots_its_file() {
     assert!(files.iter().all(|f| f.is_file()));
     assert!(files.iter().any(|f| f.ends_with("CURRENT")));
     assert!(!files.iter().any(|f| f.ends_with("LOCK")));
+    let options = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("OPTIONS-")
+            })
+            .count()
+    };
+    assert!(options(&fleet.path_of(&key)) >= 1);
+    assert_eq!(
+        options(&dir.join(fleet.path_of(&key).file_name().unwrap())),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -323,8 +337,14 @@ fn a_bad_database_gives_an_epoch_stamp_error() {
 
 #[test]
 fn a_copy_skips_the_lock_and_the_logs() {
-    assert!(skipped("LOCK") && skipped("LOG") && skipped("LOG.old.1700000000"));
-    assert!(!skipped("CURRENT") && !skipped("000012.sst"));
+    let newest = Some("OPTIONS-000012");
+    assert!(skipped("LOCK", newest) && skipped("LOG", newest));
+    assert!(skipped("LOG.old.1700000000", newest) && skipped("OPTIONS-000007", newest));
+    assert!(!skipped("CURRENT", newest) && !skipped("000012.sst", newest));
+    assert!(!skipped("OPTIONS-000012", newest));
+    let names = ["OPTIONS-000007", "OPTIONS-000012", "OPTIONS-x", "CURRENT"].map(str::to_owned);
+    assert_eq!(newest_options(&names), Some("OPTIONS-000012"));
+    assert_eq!(newest_options(&[]), None);
 }
 
 struct MapEnv(HashMap<String, String>);
@@ -350,7 +370,7 @@ fn the_config_reads_the_fleet_and_the_engine_keys() {
             r#"
             mode = "tenant"
             root = "data/tenants"
-            max_resident_bytes = 9000
+            max_resident_bytes = 2048
             ship_every_secs = 5
             shared_cache_bytes = 4096
             shared_write_buffer_bytes = 2048
@@ -363,7 +383,7 @@ fn the_config_reads_the_fleet_and_the_engine_keys() {
     )
     .unwrap();
     assert_eq!(config.fleet.root, "data/tenants");
-    assert_eq!(config.fleet.max_resident_bytes, 9000);
+    assert_eq!(config.fleet.max_resident_bytes, 2048);
     assert_eq!(config.ship_every, Duration::from_secs(5));
     assert_eq!(config.shared_cache_bytes, 4096);
     assert_eq!(config.shared_write_buffer_bytes, 2048);
@@ -420,8 +440,16 @@ fn the_config_refuses_bad_values() {
             "shared_write_buffer_bytes",
         ),
         (
-            "mode = \"tenant\"\nroot = \"r\"\nmax_resident_bytes = 4096\nshared_cache_bytes = 4096",
+            "mode = \"tenant\"\nroot = \"r\"\nmax_resident_bytes = 4095\nshared_write_buffer_bytes = 4096",
             "max_resident_bytes",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\nresident_bytes = 1024",
+            "resident_bytes is gone",
+        ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\nship_every_secs = -1",
+            "whole number of seconds",
         ),
         (
             "mode = \"tenant\"\nroot = \"r\"\n[engine]\nblock_cache_bytes = 1024",
@@ -552,7 +580,7 @@ fn a_tenant_prefix_ends_with_ff() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn open_databases_share_one_cache_and_report_their_memory() {
+async fn open_databases_share_one_cache_and_report_their_memtables() {
     let scratch = tempfile::tempdir().unwrap();
     let engine = RocksDbEngine::new(RocksDbConfig::default())
         .shared_cache_bytes(4 * 1024 * 1024)
@@ -581,7 +609,33 @@ async fn open_databases_share_one_cache_and_report_their_memory() {
     );
     assert!(ra >= 256 * 1024, "{ra}");
     assert!(ra > rb, "{ra} {rb}");
+    // The value is the memtables at the end of the last call. The shared cache does not count.
+    let memtables = da
+        .handle()
+        .with_db(|db| {
+            let cf = db.cf_handle("default").unwrap();
+            db.property_int_value_cf(cf, "rocksdb.size-all-mem-tables")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        engine.resident_bytes(da.handle()) >= memtables,
+        "{memtables}"
+    );
     assert!(engine.memory().write_buffer_usage() >= 256 * 1024);
+    // Small arena blocks keep idle memtables small.
+    let options = walk(&fleet.path_of(&a))
+        .into_iter()
+        .find(|f| {
+            f.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("OPTIONS-")
+        })
+        .unwrap();
+    let text = std::fs::read_to_string(options).unwrap();
+    assert!(text.contains("arena_block_size=65536"), "{text}");
     let handle = da.handle().clone();
     drop(da);
     fleet.close(&a).await;
@@ -626,10 +680,13 @@ async fn a_tenant_fleet_does_not_scope_keys() {
     let db = FleetRocksDb::for_key(&state, "acme").await.unwrap();
     db.put("k", "v").await.unwrap();
     assert_eq!(
-        db.lease().handle().get("k").await.unwrap(),
+        db.lease.handle().get("k").await.unwrap(),
         Some(b"v".to_vec())
     );
-    assert_eq!(db.lease().key(), &runtime.fleet.key_for("acme").unwrap());
+    assert_eq!(db.key(), &runtime.fleet.key_for("acme").unwrap());
+    assert_eq!(db.epoch(), None);
+    let held = db.shard_lease();
+    drop(held);
     assert!(format!("{db:?}").contains("FleetRocksDb"));
     drop(db);
     runtime.shutdown().await;
@@ -642,16 +699,16 @@ async fn a_slot_fleet_scopes_each_tenant_to_its_prefix() {
     let (a, b) = same_slot(&runtime.fleet);
     let da = FleetRocksDb::for_key(&state, &a).await.unwrap();
     let db = FleetRocksDb::for_key(&state, &b).await.unwrap();
-    assert_eq!(da.lease().key(), db.lease().key());
+    assert_eq!(da.key(), db.key());
     da.put("k", "a").await.unwrap();
     assert_eq!(db.get("k").await.unwrap(), None);
     db.put("k", "b").await.unwrap();
     assert_eq!(da.get("k").await.unwrap(), Some(b"a".to_vec()));
-    let raw = da.lease().handle().get(tenant_prefix(&a)).await.unwrap();
+    let raw = da.lease.handle().get(tenant_prefix(&a)).await.unwrap();
     assert_eq!(raw, None);
     let stored = [tenant_prefix(&a), b"k".to_vec()].concat();
     assert_eq!(
-        da.lease().handle().get(stored).await.unwrap(),
+        da.lease.handle().get(stored).await.unwrap(),
         Some(b"a".to_vec())
     );
     let page = db.scan().fetch().await.unwrap();
@@ -709,7 +766,7 @@ async fn a_tenant_delete_removes_only_the_tenant_keys_in_slot_mode() {
         db.cf("events").scan().fetch().await.unwrap().entries.len(),
         4
     );
-    assert!(runtime.fleet.exists(da.lease().key()));
+    assert!(runtime.fleet.exists(da.key()));
     drop((da, db));
     assert!(!FleetRocksDb::delete_tenant(&state, &a).await.unwrap());
     let err = FleetRocksDb::delete_tenant(&state, "").await.unwrap_err();
@@ -825,4 +882,130 @@ async fn a_second_generation_ships_only_the_new_files() {
     }
     assert!(second.reused >= old_ssts.len(), "{second:?}");
     assert!(second.bytes * 4 < first.bytes, "{first:?} {second:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_delete_does_not_make_a_missing_slot_database() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut config = slot_config(&scratch.path().join("f"));
+    config.create_on_demand = Some(false);
+    let (state, runtime) = runtime(config).await;
+    assert!(!FleetRocksDb::delete_tenant(&state, "acme").await.unwrap());
+    let key = runtime.fleet.key_for("acme").unwrap();
+    assert!(!runtime.fleet.exists(&key));
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_extractor_scopes_to_the_shard_key_override() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (state, runtime) = runtime(slot_config(&scratch.path().join("f"))).await;
+    let (mut parts, ()) = http::Request::builder()
+        .extension(autumn_web::sharding::ShardKeyOverride("acme".to_owned()))
+        .body(())
+        .unwrap()
+        .into_parts();
+    let db = <FleetRocksDb as axum::extract::FromRequestParts<AppState>>::from_request_parts(
+        &mut parts, &state,
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.key(), &runtime.fleet.key_for("acme").unwrap());
+    db.put("k", "v").await.unwrap();
+    let stored = [tenant_prefix("acme"), b"k".to_vec()].concat();
+    assert_eq!(
+        db.lease.handle().get(stored).await.unwrap(),
+        Some(b"v".to_vec())
+    );
+    let (mut parts, ()) = http::Request::builder()
+        .extension(autumn_web::sharding::ShardKeyOverride(String::new()))
+        .body(())
+        .unwrap()
+        .into_parts();
+    let err = <FleetRocksDb as axum::extract::FromRequestParts<AppState>>::from_request_parts(
+        &mut parts, &state,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status(), http::StatusCode::BAD_REQUEST);
+    drop(db);
+    runtime.shutdown().await;
+}
+
+/// Opens the slot database of `tenant` and closes it again.
+async fn open_slot(fleet: &DatabaseFleet<RocksDbEngine>, tenant: &str) -> Result<(), FleetError> {
+    let key = key(fleet, tenant);
+    let db = fleet.open(&key).await?;
+    drop(db);
+    fleet.close(&key).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slot_database_without_the_layout_stamp_is_refused_if_it_has_keys() {
+    let scratch = tempfile::tempdir().unwrap();
+    let engine = RocksDbEngine::new(RocksDbConfig::default());
+    let fleet =
+        DatabaseFleet::with_engine(&slot_config(&scratch.path().join("f")), engine).unwrap();
+    // An empty database of an older version gets the stamp.
+    open_slot(&fleet, "acme").await.unwrap();
+    let path = fleet.path_of(&key(&fleet, "acme"));
+    let older = |raw_key: Option<&[u8]>| {
+        let names = Database::list_cf(&Options::default(), &path).unwrap();
+        let db = rocksdb::DB::open_cf(&Options::default(), &path, names).unwrap();
+        db.delete_cf(db.cf_handle(FLEET_CF).unwrap(), LAYOUT_KEY)
+            .unwrap();
+        if let Some(raw_key) = raw_key {
+            db.put(raw_key, b"old").unwrap();
+        }
+    };
+    older(None);
+    open_slot(&fleet, "acme").await.unwrap();
+    // A database of an older version with keys does not open.
+    older(Some(b"1\xFFraw"));
+    let err = open_slot(&fleet, "acme").await.unwrap_err();
+    assert!(matches!(err, FleetError::Unavailable { .. }), "{err}");
+    assert!(err.to_string().contains("tenant prefix"), "{err}");
+    // The new stamp lets the database open.
+    let names = Database::list_cf(&Options::default(), &path).unwrap();
+    let db = rocksdb::DB::open_cf(&Options::default(), &path, names).unwrap();
+    db.put_cf(db.cf_handle(FLEET_CF).unwrap(), LAYOUT_KEY, SLOT_LAYOUT)
+        .unwrap();
+    drop(db);
+    open_slot(&fleet, "acme").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_database_needs_no_layout_stamp() {
+    let scratch = tempfile::tempdir().unwrap();
+    let engine = RocksDbEngine::new(RocksDbConfig::default());
+    let fleet =
+        DatabaseFleet::with_engine(&fleet_config(&scratch.path().join("f")), engine).unwrap();
+    let key = key(&fleet, "acme");
+    let db = fleet.open(&key).await.unwrap();
+    db.handle().put("k", "v").await.unwrap();
+    let layout = db
+        .handle()
+        .internal(|db| Ok(db.get_cf(db.cf_handle(FLEET_CF).unwrap(), LAYOUT_KEY)?))
+        .await
+        .unwrap();
+    assert_eq!(layout, None);
+    drop(db);
+    fleet.close_all().await;
+}
+
+#[test]
+fn the_readme_fleet_config_is_valid() {
+    let readme = include_str!("../../README.md");
+    let block = readme
+        .split("```toml")
+        .skip(1)
+        .filter_map(|rest| rest.split("```").next())
+        .find(|block| block.contains("[rocksdb_fleet]"))
+        .unwrap();
+    let mut root: toml::Table = block.parse().unwrap();
+    let toml::Value::Table(section) = root.remove("rocksdb_fleet").unwrap() else {
+        panic!("[rocksdb_fleet] is a table");
+    };
+    RocksDbFleetConfig::from_table("rocksdb_fleet", section).unwrap();
 }
