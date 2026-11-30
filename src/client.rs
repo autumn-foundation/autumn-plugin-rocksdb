@@ -37,7 +37,7 @@ use crate::bounds::{Bounds, Range};
 use crate::config::{RESERVED_PREFIX, RocksDbConfig};
 use crate::error::RocksDbError;
 use crate::metrics::{ColumnFamilyProperties, Metrics, Outcome, Properties};
-use crate::open::{self, Database, Setup};
+use crate::open::{self, Database, Setup, SharedMemory};
 
 /// The longest wait at shutdown for open calls to end.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
@@ -49,6 +49,8 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct RocksDb {
     inner: Arc<Inner>,
+    /// The key prefix of a tenant scope. `None` gives the whole database.
+    scope: Option<Arc<[u8]>>,
 }
 
 struct Inner {
@@ -169,18 +171,19 @@ impl RocksDb {
     ///
     /// Returns [`RocksDbError::Config`] for a bad configuration, or the RocksDB error of the open.
     pub async fn open(config: RocksDbConfig) -> Result<Self, RocksDbError> {
-        Self::open_with(config, Vec::new(), Arc::default()).await
+        Self::open_with(config, Vec::new(), Arc::default(), None).await
     }
 
-    /// Opens the database with setup hooks and shared metrics.
+    /// Opens the database with setup hooks, shared metrics and shared memory.
     pub(crate) async fn open_with(
         config: RocksDbConfig,
         setups: Vec<Setup>,
         metrics: Arc<Metrics>,
+        memory: Option<SharedMemory>,
     ) -> Result<Self, RocksDbError> {
         config.validate()?;
         let (opened, config) = tokio::task::spawn_blocking(move || {
-            open::open(&config, &setups).map(|opened| (opened, config))
+            open::open_shared(&config, &setups, memory.as_ref()).map(|opened| (opened, config))
         })
         .await
         .map_err(|_| RocksDbError::TaskFailed)??;
@@ -194,7 +197,89 @@ impl RocksDb {
                 shutting_down: AtomicBool::new(false),
                 shutdown_done: OnceCell::new(),
             }),
+            scope: None,
         })
+    }
+
+    /// A tenant scope of this database. Each key of the user API gets `prefix`.
+    ///
+    /// `prefix` must not start another scope prefix of the same database.
+    #[cfg(feature = "fleet")]
+    pub(crate) fn scoped(&self, prefix: Vec<u8>) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            scope: Some(Arc::from(prefix)),
+        }
+    }
+
+    /// Deletes each key of the scope in each user column family. One atomic write.
+    ///
+    /// Returns `true` if a key was there. Compaction removes the data from disk later.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RocksDbError::NotSupported`] with no scope, [`RocksDbError::ReadOnly`],
+    /// or another [`RocksDbError`].
+    #[cfg(feature = "fleet")]
+    pub(crate) async fn delete_scope(&self) -> Result<bool, RocksDbError> {
+        let scope = self.scope.clone().ok_or(RocksDbError::NotSupported {
+            operation: "delete_scope without a tenant scope",
+        })?;
+        if self.config().is_read_only() {
+            return Err(RocksDbError::ReadOnly);
+        }
+        let end = crate::bounds::prefix_end(&scope).ok_or(RocksDbError::NotSupported {
+            operation: "delete_scope with an empty tenant",
+        })?;
+        let names: Vec<String> = self
+            .inner
+            .column_families
+            .iter()
+            .filter(|name| !name.starts_with(RESERVED_PREFIX))
+            .cloned()
+            .collect();
+        let sync = self.config().sync_writes;
+        self.call(move |db| {
+            let mut found = false;
+            let mut batch = WriteBatch::default();
+            for name in &names {
+                let cf = handle(db, name)?;
+                let mut options = ReadOptions::default();
+                options.set_iterate_upper_bound(end.clone());
+                let mut keys = db.iterator_cf_opt(
+                    cf,
+                    options,
+                    IteratorMode::From(&scope, rocksdb::Direction::Forward),
+                );
+                if keys.next().transpose()?.is_some() {
+                    found = true;
+                    batch.delete_range_cf(cf, &*scope, &end);
+                }
+            }
+            if found {
+                let mut options = WriteOptions::default();
+                options.set_sync(sync);
+                db.write_opt(batch, &options)?;
+            }
+            Ok(found)
+        })
+        .await
+    }
+
+    /// The key that RocksDB stores for the user key `key`.
+    fn stored(&self, key: &[u8]) -> Vec<u8> {
+        match &self.scope {
+            Some(scope) => [scope, key].concat(),
+            None => key.to_vec(),
+        }
+    }
+
+    /// Refuses an operation that sees the whole database in a tenant scope.
+    fn check_unscoped(&self, operation: &'static str) -> Result<(), RocksDbError> {
+        if self.scope.is_some() {
+            return Err(RocksDbError::NotSupported { operation });
+        }
+        Ok(())
     }
 
     /// A handle to the column family `name`.
@@ -308,11 +393,13 @@ impl RocksDb {
     /// # Errors
     ///
     /// Returns the error of `work`, [`RocksDbError::Timeout`], or [`RocksDbError::TaskFailed`] if `work` panics.
+    /// Returns [`RocksDbError::NotSupported`] in a tenant scope.
     pub async fn with_db<T, F>(&self, work: F) -> Result<T, RocksDbError>
     where
         T: Send + 'static,
         F: FnOnce(&Database) -> Result<T, rocksdb::Error> + Send + 'static,
     {
+        self.check_unscoped("with_db in a tenant scope")?;
         self.call(move |db| work(db).map_err(RocksDbError::from))
             .await
     }
@@ -324,8 +411,9 @@ impl RocksDb {
     ///
     /// # Errors
     ///
-    /// Returns [`RocksDbError::NotSupported`] for an in-memory database, or the RocksDB error.
+    /// Returns [`RocksDbError::NotSupported`] for an in-memory database or a tenant scope, or the RocksDB error.
     pub async fn checkpoint(&self, dir: impl AsRef<Path>) -> Result<(), RocksDbError> {
+        self.check_unscoped("checkpoint in a tenant scope")?;
         if self.inner.config.is_in_memory() {
             return Err(RocksDbError::NotSupported {
                 operation: "checkpoint",
@@ -568,6 +656,32 @@ impl RocksDb {
         }
     }
 
+    /// The memtable and table reader bytes of each column family. `None` after a close.
+    ///
+    /// RocksDB keeps these properties in memory. It runs on the caller thread.
+    #[cfg(feature = "fleet")]
+    pub(crate) fn memory_bytes(&self) -> Option<u64> {
+        const PROPERTIES: [&str; 2] = [
+            "rocksdb.size-all-mem-tables",
+            "rocksdb.estimate-table-readers-mem",
+        ];
+        let db = self.database()?;
+        let total = self
+            .inner
+            .column_families
+            .iter()
+            .filter_map(|name| db.cf_handle(name))
+            .flat_map(|cf| PROPERTIES.map(|name| (cf, name)))
+            .map(|(cf, name)| {
+                db.property_int_value_cf(cf, name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0)
+            })
+            .fold(0_u64, u64::saturating_add);
+        Some(total)
+    }
+
     /// Returns `true` while a call runs.
     #[cfg(feature = "fleet")]
     pub(crate) fn is_busy(&self) -> bool {
@@ -669,9 +783,10 @@ impl Keyspace {
     ///
     /// Returns [`RocksDbError`] if the key is too large, the column family is not usable or RocksDB fails.
     pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>, RocksDbError> {
-        let key = key.as_ref().to_vec();
-        self.check(&key)?;
+        let key = key.as_ref();
+        self.check(key)?;
         let key_len = key.len();
+        let key = self.db.stored(key);
         let name = Arc::clone(&self.name);
         let value = self
             .db
@@ -704,8 +819,9 @@ impl Keyspace {
     ///
     /// See [`get`](Self::get).
     pub async fn exists(&self, key: impl AsRef<[u8]>) -> Result<bool, RocksDbError> {
-        let key = key.as_ref().to_vec();
-        self.check(&key)?;
+        let key = key.as_ref();
+        self.check(key)?;
+        let key = self.db.stored(key);
         let name = Arc::clone(&self.name);
         self.db
             .call(move |db| Ok(db.get_pinned_cf(handle(db, &name)?, &key)?.is_some()))
@@ -843,14 +959,17 @@ impl Scan {
         {
             db.check_key(key)?;
         }
-        let bounds = Bounds::new(&range);
+        let (bounds, strip) = match &db.scope {
+            Some(scope) => (Bounds::new(&range.scoped(scope)), scope.len()),
+            None => (Bounds::new(&range), 0),
+        };
         if bounds.is_empty() {
             return Ok(Page::default());
         }
         let max_bytes = db.config().max_scan_bytes;
         let name = Arc::clone(&keyspace.name);
         let page = db
-            .call(move |db| read_page(db, &name, bounds, limit, max_bytes))
+            .call(move |db| read_page(db, &name, bounds, limit, max_bytes, strip))
             .await?;
         let bytes = page
             .entries
@@ -959,12 +1078,19 @@ impl Batch {
             };
         }
         let sync = db.config().sync_writes;
+        let scope = db.scope.clone();
         db.call(move |db| {
+            let stored = |key: &[u8]| match &scope {
+                Some(scope) => [scope, key].concat(),
+                None => key.to_vec(),
+            };
             let mut batch = WriteBatch::default();
             for write in &writes {
                 match write {
-                    Write::Put { cf, key, value } => batch.put_cf(handle(db, cf)?, key, value),
-                    Write::Delete { cf, key } => batch.delete_cf(handle(db, cf)?, key),
+                    Write::Put { cf, key, value } => {
+                        batch.put_cf(handle(db, cf)?, stored(key), value);
+                    }
+                    Write::Delete { cf, key } => batch.delete_cf(handle(db, cf)?, stored(key)),
                 }
             }
             let mut options = WriteOptions::default();
@@ -993,13 +1119,14 @@ fn handle<'a>(db: &'a Database, name: &str) -> Result<&'a ColumnFamily, RocksDbE
         })
 }
 
-/// Reads one scan page in the bounds.
+/// Reads one scan page in the bounds. Each returned key loses its first `strip` bytes: the scope.
 fn read_page(
     db: &Database,
     name: &str,
     bounds: Bounds,
     limit: usize,
     max_bytes: usize,
+    strip: usize,
 ) -> Result<Page, RocksDbError> {
     let mut options = ReadOptions::default();
     options.set_iterate_lower_bound(bounds.lower);
@@ -1010,13 +1137,15 @@ fn read_page(
     let mut bytes = 0_usize;
     for item in db.iterator_cf_opt(handle(db, name)?, options, IteratorMode::Start) {
         let (key, value) = item?;
+        // The bounds keep each key in the scope, so each key is at least `strip` bytes.
+        let key = key.get(strip..).unwrap_or_default();
         let size = key.len().saturating_add(value.len());
         let full = page.entries.len() == limit || bytes.saturating_add(size) > max_bytes;
         if full {
             if page.entries.is_empty() {
                 return Err(RocksDbError::EntryTooLarge {
                     limit_bytes: max_bytes,
-                    key: key.into_vec(),
+                    key: key.to_vec(),
                 });
             }
             page.next = page.entries.last().map(|entry| entry.key.clone());
@@ -1024,7 +1153,7 @@ fn read_page(
         }
         bytes = bytes.saturating_add(size);
         page.entries.push(Entry {
-            key: key.into_vec(),
+            key: key.to_vec(),
             value: value.into_vec(),
         });
     }

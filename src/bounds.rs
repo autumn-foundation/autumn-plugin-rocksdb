@@ -31,6 +31,20 @@ pub(crate) struct Range {
     pub(crate) after: Option<Vec<u8>>,
 }
 
+impl Range {
+    /// Adds `scope` before each condition. With no prefix, the prefix becomes `scope`.
+    pub(crate) fn scoped(&self, scope: &[u8]) -> Self {
+        let add = |key: &Option<Vec<u8>>| key.as_ref().map(|key| [scope, key].concat());
+        let prefix = self.prefix.as_deref().unwrap_or_default();
+        Self {
+            prefix: Some([scope, prefix].concat()),
+            start: add(&self.start),
+            end: add(&self.end),
+            after: add(&self.after),
+        }
+    }
+}
+
 impl Bounds {
     /// Makes the bounds of `range`.
     pub(crate) fn new(range: &Range) -> Self {

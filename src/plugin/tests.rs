@@ -76,6 +76,7 @@ async fn the_metrics_source_has_counters_and_properties() {
         RocksDbConfig::default(),
         Vec::new(),
         Arc::clone(&shared.metrics),
+        None,
     )
     .await
     .unwrap();
@@ -133,6 +134,7 @@ async fn the_metrics_source_after_close_has_counters_only() {
         RocksDbConfig::default(),
         Vec::new(),
         Arc::clone(&shared.metrics),
+        None,
     )
     .await
     .unwrap();

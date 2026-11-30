@@ -199,7 +199,7 @@ impl Plugin for RocksDbPlugin {
             let sessions = sessions.clone();
             async move {
                 let config = resolved.as_ref().clone().map_err(|err| boot_error(&err))?;
-                let db = RocksDb::open_with(config, setups, Arc::clone(&shared.metrics))
+                let db = RocksDb::open_with(config, setups, Arc::clone(&shared.metrics), None)
                     .await
                     .map_err(|err| boot_error(&err))?;
                 state.insert_extension(db.clone());

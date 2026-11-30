@@ -73,10 +73,13 @@ fn control_pool(dir: &FsPath) -> Pool<RuntimeConnection> {
 
 fn fleet_config(root: &FsPath, mode: FleetMode, restore_missing: bool) -> DatabaseFleetConfig {
     let mut table = toml::Table::new();
-    table.insert("mode".to_owned(), toml::Value::String(match mode {
-        FleetMode::Slot => "slot".to_owned(),
-        _ => "tenant".to_owned(),
-    }));
+    table.insert(
+        "mode".to_owned(),
+        toml::Value::String(match mode {
+            FleetMode::Slot => "slot".to_owned(),
+            _ => "tenant".to_owned(),
+        }),
+    );
     table.insert("root".to_owned(), root.display().to_string().into());
     table.insert("create_on_demand".to_owned(), true.into());
     table.insert("restore_missing".to_owned(), restore_missing.into());
@@ -106,7 +109,9 @@ async fn ownership(
     let clock: Arc<dyn ClockSource> = Arc::new(clock.clone());
     let store = SqlSlotOwnership::new(control_pool(dir), clock);
     store.ensure_schema().await.unwrap();
-    Arc::new(FleetOwnership::new(Arc::new(store), OwnerId::new(owner).unwrap(), ranges, TTL).unwrap())
+    Arc::new(
+        FleetOwnership::new(Arc::new(store), OwnerId::new(owner).unwrap(), ranges, TTL).unwrap(),
+    )
 }
 
 async fn post(client: &TestClient, tenant: &str, value: &str) {
@@ -130,17 +135,32 @@ async fn read(client: &TestClient, tenant: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_that_does_not_own_the_slot_gives_421() {
     let tmp = tempfile::tempdir().unwrap();
-    let clock = TickingClock::starting_at(autumn_web::time::Timestamp::from_millisecond(1_000_000).unwrap());
+    let clock = TickingClock::starting_at(
+        autumn_web::time::Timestamp::from_millisecond(1_000_000).unwrap(),
+    );
     for mode in [FleetMode::Tenant, FleetMode::Slot] {
         let fleet = fleet(&tmp.path().join(format!("{mode:?}")), mode, false);
         let slot = fleet.key_for("acme").unwrap().routing_slot();
         let other = if slot == 0 { 1 } else { slot - 1 };
-        let owned = ownership(tmp.path(), &format!("host-{mode:?}"), vec![SlotRange::new(other, other).unwrap()], &clock).await;
+        let owned = ownership(
+            tmp.path(),
+            &format!("host-{mode:?}"),
+            vec![SlotRange::new(other, other).unwrap()],
+            &clock,
+        )
+        .await;
         fleet.start_ownership(owned).await.unwrap();
         let client = app(&fleet);
-        let response = client.get("/values").header("x-tenant-id", "acme").send().await;
+        let response = client
+            .get("/values")
+            .header("x-tenant-id", "acme")
+            .send()
+            .await;
         response.assert_status(421);
-        assert!(fleet.open_keys().is_empty(), "{mode:?}: a non-owner opened a database");
+        assert!(
+            fleet.open_keys().is_empty(),
+            "{mode:?}: a non-owner opened a database"
+        );
         client.get("/values").send().await.assert_status(400);
         fleet.close_all().await;
         assert!(fleet.release_ownership().await);
@@ -156,7 +176,8 @@ async fn tenants_in_one_slot_do_not_see_each_other() {
         .map(|n| format!("t{n}"))
         .find_map(|tenant| {
             let key = fleet.key_for(&tenant).unwrap();
-            seen.insert(key, tenant.clone()).map(|first| (first, tenant))
+            seen.insert(key, tenant.clone())
+                .map(|first| (first, tenant))
         })
         .expect("two tenants share a slot");
     let client = app(&fleet);
@@ -176,7 +197,13 @@ struct Host {
     client: TestClient,
 }
 
-async fn host(dir: &FsPath, volume: &str, owner: &str, clock: &TickingClock, mode: FleetMode) -> Host {
+async fn host(
+    dir: &FsPath,
+    volume: &str,
+    owner: &str,
+    clock: &TickingClock,
+    mode: FleetMode,
+) -> Host {
     let fleet = fleet(&dir.join(volume), mode, true);
     let shared: Arc<dyn ClockSource> = Arc::new(clock.clone());
     let destination: Arc<dyn ReplicaDestination> =
@@ -214,7 +241,9 @@ async fn host(dir: &FsPath, volume: &str, owner: &str, clock: &TickingClock, mod
 async fn a_takeover_restores_from_generations_with_no_volume() {
     for mode in [FleetMode::Tenant, FleetMode::Slot] {
         let tmp = tempfile::tempdir().unwrap();
-        let clock = TickingClock::starting_at(autumn_web::time::Timestamp::from_millisecond(1_000_000).unwrap());
+        let clock = TickingClock::starting_at(
+            autumn_web::time::Timestamp::from_millisecond(1_000_000).unwrap(),
+        );
 
         // Host A serves the tenant and ships a generation.
         let a = host(tmp.path(), "vol-a", "host-a", &clock, mode).await;
@@ -222,7 +251,10 @@ async fn a_takeover_restores_from_generations_with_no_volume() {
         post(&a.client, "acme", "plan").await;
         post(&a.client, "acme", "ship").await;
         let shipped = a.fleet.ship_now(&key).await.unwrap();
-        assert!(shipped.generation.is_some() && shipped.shipped > 0, "{shipped:?}");
+        assert!(
+            shipped.generation.is_some() && shipped.shipped > 0,
+            "{shipped:?}"
+        );
         // A write after the last generation is inside the RPO. A crash loses it.
         post(&a.client, "acme", "unshipped").await;
 
@@ -248,7 +280,11 @@ async fn a_takeover_restores_from_generations_with_no_volume() {
         b.fleet.close_all().await;
         assert!(b.fleet.release_ownership().await);
         let c = host(tmp.path(), "vol-c", "host-c", &clock, mode).await;
-        assert_eq!(read(&c.client, "acme").await, ["plan", "ship", "takeover"], "{mode:?}");
+        assert_eq!(
+            read(&c.client, "acme").await,
+            ["plan", "ship", "takeover"],
+            "{mode:?}"
+        );
         c.fleet.close_all().await;
         a.fleet.close_all().await;
     }

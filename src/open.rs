@@ -18,7 +18,7 @@ use std::sync::Arc;
 use rocksdb::compaction_filter::Decision;
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, DBWithThreadMode, Env,
-    Options, SingleThreaded,
+    Options, SingleThreaded, WriteBufferManager,
 };
 
 use crate::config::{Compression, RocksDbConfig};
@@ -56,6 +56,49 @@ pub(crate) fn memory_path() -> PathBuf {
     std::env::temp_dir().join(MEMORY_DIR)
 }
 
+/// Memory that many databases share: one block cache and one write buffer manager.
+///
+/// Clones share the same cache and manager.
+#[derive(Clone)]
+#[cfg_attr(
+    not(feature = "fleet"),
+    allow(dead_code, reason = "only a fleet makes it")
+)]
+pub(crate) struct SharedMemory {
+    cache: Cache,
+    write_buffers: WriteBufferManager,
+}
+
+#[cfg(feature = "fleet")]
+impl SharedMemory {
+    /// Makes an LRU block cache of `cache_bytes` and a write buffer manager of `write_buffer_bytes`.
+    ///
+    /// The manager flushes memtables above its limit. It does not stall writes.
+    pub(crate) fn new(cache_bytes: usize, write_buffer_bytes: usize) -> Self {
+        Self {
+            cache: Cache::new_lru_cache(cache_bytes),
+            write_buffers: WriteBufferManager::new_write_buffer_manager(write_buffer_bytes, false),
+        }
+    }
+
+    /// The bytes in the shared block cache.
+    pub(crate) fn cache_usage(&self) -> usize {
+        self.cache.get_usage()
+    }
+
+    /// The memtable bytes of all databases.
+    #[cfg(test)]
+    pub(crate) fn write_buffer_usage(&self) -> usize {
+        self.write_buffers.get_usage()
+    }
+}
+
+impl std::fmt::Debug for SharedMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedMemory").finish_non_exhaustive()
+    }
+}
+
 /// An open database.
 pub(crate) struct Opened {
     pub(crate) db: Database,
@@ -64,9 +107,19 @@ pub(crate) struct Opened {
 }
 
 /// Opens the database and runs the setup hooks.
+#[cfg(test)]
 pub(crate) fn open(config: &RocksDbConfig, setups: &[Setup]) -> Result<Opened, RocksDbError> {
+    open_shared(config, setups, None)
+}
+
+/// Opens the database with `memory`, if given, and runs the setup hooks.
+pub(crate) fn open_shared(
+    config: &RocksDbConfig,
+    setups: &[Setup],
+    memory: Option<&SharedMemory>,
+) -> Result<Opened, RocksDbError> {
     config.validate()?;
-    let mut options = options(config);
+    let mut options = options(config, memory);
     let path = if config.is_in_memory() {
         options.set_env(&Env::mem_env()?);
         // The info log is in memory too. Keep it small.
@@ -127,8 +180,8 @@ pub(crate) fn make_private(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Gives the database options of `config`.
-fn options(config: &RocksDbConfig) -> Options {
+/// Gives the database options of `config`. `memory` replaces the block cache of `config`.
+fn options(config: &RocksDbConfig, memory: Option<&SharedMemory>) -> Options {
     let mut options = Options::default();
     let writable = !config.is_read_only();
     options.create_if_missing(writable && config.create_if_missing);
@@ -149,7 +202,10 @@ fn options(config: &RocksDbConfig) -> Options {
         Compression::None => DBCompressionType::None,
     });
     let mut table = BlockBasedOptions::default();
-    if let Some(bytes) = config.block_cache_bytes {
+    if let Some(memory) = memory {
+        table.set_block_cache(&memory.cache);
+        options.set_write_buffer_manager(&memory.write_buffers);
+    } else if let Some(bytes) = config.block_cache_bytes {
         table.set_block_cache(&Cache::new_lru_cache(bytes));
     }
     if config.bloom_filter_bits > 0 {

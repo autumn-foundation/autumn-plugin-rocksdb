@@ -35,7 +35,8 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use autumn_web::app::AppBuilder;
@@ -44,7 +45,7 @@ use autumn_web::db::fleet::{DatabaseFleet, FleetError};
 use autumn_web::db::fleet_engine::{FleetEngine, ShipMode};
 use autumn_web::db::fleet_ownership::{FleetOwnership, OWNERSHIP_INDICATOR, OwnerId, SlotRange};
 use autumn_web::fleet::FleetLease;
-use autumn_web::fleet_layout::FleetDbKey;
+use autumn_web::fleet_layout::{FleetDbKey, FleetMode};
 use autumn_web::lock::FencingToken;
 use autumn_web::plugin::Plugin;
 use autumn_web::reexports::tokio_util::sync::CancellationToken;
@@ -55,7 +56,7 @@ use crate::client::RocksDb;
 use crate::config::{ConfigError, RocksDbConfig, layered_section};
 use crate::error::RocksDbError;
 use crate::metrics::Metrics;
-use crate::open::{Database, FLEET_CF, Setup};
+use crate::open::{Database, FLEET_CF, Setup, SharedMemory};
 
 /// The plugin name of [`RocksDbFleetPlugin`] in Autumn diagnostics.
 pub const FLEET_PLUGIN_NAME: &str = "autumn-plugin-rocksdb-fleet";
@@ -66,8 +67,14 @@ pub const DEFAULT_FLEET_SECTION: &str = "rocksdb_fleet";
 /// The default interval between two shipped generations.
 pub const DEFAULT_SHIP_EVERY: Duration = Duration::from_mins(1);
 
-/// The default memory that the fleet counts for one open database: 128 MiB.
-pub const DEFAULT_RESIDENT_BYTES: u64 = 128 * 1024 * 1024;
+/// The default size of the block cache that all databases share: 64 MiB.
+pub const DEFAULT_SHARED_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The default memtable limit of all databases together: 64 MiB.
+pub const DEFAULT_SHARED_WRITE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// The byte after the tenant in a slot mode key. Valid UTF-8 never has it.
+const TENANT_END: u8 = 0xFF;
 
 /// The identity key of the key name.
 const NAME_KEY: &[u8] = b"name";
@@ -80,17 +87,35 @@ fn skipped(name: &str) -> bool {
     name == "LOCK" || name == "LOG" || name.starts_with("LOG.old")
 }
 
+/// The key prefix of `tenant` in a slot mode database: the tenant UTF-8 bytes and `0xFF`.
+///
+/// No tenant prefix starts another one, because UTF-8 never has `0xFF`.
+#[must_use]
+pub fn tenant_prefix(tenant: &str) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(tenant.len() + 1);
+    prefix.extend_from_slice(tenant.as_bytes());
+    prefix.push(TENANT_END);
+    prefix
+}
+
 /// The RocksDB engine of an Autumn fleet. See the module contract.
 pub struct RocksDbEngine {
     template: RocksDbConfig,
     setups: Vec<Setup>,
     metrics: Arc<Metrics>,
     ship_every: Duration,
-    resident_bytes: u64,
+    shared_cache_bytes: usize,
+    shared_write_buffer_bytes: usize,
+    /// The shared cache and write buffer manager. The first open makes them.
+    memory: OnceLock<SharedMemory>,
+    /// The count of open databases. Each one gets an equal share of the cache.
+    open: AtomicUsize,
 }
 
 impl RocksDbEngine {
     /// Makes an engine that opens each database with `template`. The fleet sets the path.
+    ///
+    /// The shared block cache replaces `block_cache_bytes` of `template`.
     #[must_use]
     pub fn new(template: RocksDbConfig) -> Self {
         Self {
@@ -98,7 +123,10 @@ impl RocksDbEngine {
             setups: Vec::new(),
             metrics: Arc::default(),
             ship_every: DEFAULT_SHIP_EVERY,
-            resident_bytes: DEFAULT_RESIDENT_BYTES,
+            shared_cache_bytes: DEFAULT_SHARED_CACHE_BYTES,
+            shared_write_buffer_bytes: DEFAULT_SHARED_WRITE_BUFFER_BYTES,
+            memory: OnceLock::new(),
+            open: AtomicUsize::new(0),
         }
     }
 
@@ -109,13 +137,25 @@ impl RocksDbEngine {
         self
     }
 
-    /// Sets the memory that the fleet counts for one open database.
-    ///
-    /// Set it near the block cache and the write buffers. The fleet budget closes idle databases with it.
+    /// Sets the size of the block cache that all databases share.
     #[must_use]
-    pub const fn resident_bytes(mut self, bytes: u64) -> Self {
-        self.resident_bytes = bytes;
+    pub const fn shared_cache_bytes(mut self, bytes: usize) -> Self {
+        self.shared_cache_bytes = bytes;
         self
+    }
+
+    /// Sets the memtable limit of all databases together. Above it, RocksDB flushes memtables.
+    #[must_use]
+    pub const fn shared_write_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.shared_write_buffer_bytes = bytes;
+        self
+    }
+
+    /// The shared cache and write buffer manager.
+    fn memory(&self) -> &SharedMemory {
+        self.memory.get_or_init(|| {
+            SharedMemory::new(self.shared_cache_bytes, self.shared_write_buffer_bytes)
+        })
     }
 
     /// Adds Rust code that runs on each database at open.
@@ -134,6 +174,7 @@ impl RocksDbEngine {
         config.create_if_missing = true;
         config.cache = false;
         config.sessions = false;
+        config.block_cache_bytes = None;
         config.fleet_identity = true;
         config
     }
@@ -144,7 +185,8 @@ impl std::fmt::Debug for RocksDbEngine {
         f.debug_struct("RocksDbEngine")
             .field("setups", &self.setups.len())
             .field("ship_every", &self.ship_every)
-            .field("resident_bytes", &self.resident_bytes)
+            .field("shared_cache_bytes", &self.shared_cache_bytes)
+            .field("shared_write_buffer_bytes", &self.shared_write_buffer_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -265,6 +307,7 @@ impl FleetEngine for RocksDbEngine {
             self.config_for(path),
             self.setups.clone(),
             Arc::clone(&self.metrics),
+            Some(self.memory().clone()),
         )
         .await
         .map_err(engine_error("open database"))?;
@@ -279,11 +322,18 @@ impl FleetEngine for RocksDbEngine {
             db.close_now();
             return Err(err);
         }
+        self.open.fetch_add(1, Ordering::AcqRel);
         Ok(db)
     }
 
     fn close(&self, handle: &RocksDb) {
+        if handle.is_closed() {
+            return;
+        }
         handle.close_now();
+        let _ = self
+            .open
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     }
 
     fn in_use(&self, handle: &RocksDb) -> bool {
@@ -327,8 +377,13 @@ impl FleetEngine for RocksDbEngine {
         }
     }
 
-    fn resident_bytes(&self, _handle: &RocksDb) -> u64 {
-        self.resident_bytes
+    fn resident_bytes(&self, handle: &RocksDb) -> u64 {
+        let Some(own) = handle.memory_bytes() else {
+            return 0;
+        };
+        let open = self.open.load(Ordering::Acquire).max(1);
+        let share = self.memory().cache_usage() / open;
+        own.saturating_add(u64::try_from(share).unwrap_or(u64::MAX))
     }
 
     fn ship_mode(&self) -> ShipMode {
@@ -361,30 +416,85 @@ impl FleetEngine for RocksDbEngine {
 /// The RocksDB database of the request tenant, from a [`RocksDbFleetPlugin`] fleet.
 ///
 /// It derefs to [`RocksDb`]. The fleet keeps the database open while the value lives.
+/// In slot mode, it is a tenant scope: each key gets [`tenant_prefix`].
 ///
 /// The rejection is the fleet error status: `400` with no tenant, `421` when another host owns the
 /// slot, and `503` with no fleet.
 #[derive(Debug, Clone)]
-pub struct FleetRocksDb(pub FleetLease<RocksDbEngine>);
+pub struct FleetRocksDb {
+    lease: FleetLease<RocksDbEngine>,
+    db: RocksDb,
+}
 
 impl FleetRocksDb {
-    /// Opens the database of `key` with no request, for example in a job or a task.
+    /// Opens the database of the tenant `key` with no request, for example in a job or a task.
     ///
     /// # Errors
     ///
-    /// Returns the [`FleetError`] of [`autumn_web::fleet::resolve_key`].
+    /// Returns [`FleetError::NoRoutingKey`] for an empty tenant in slot mode,
+    /// or the [`FleetError`] of [`autumn_web::fleet::resolve_key`].
     pub async fn for_key(state: &AppState, key: &str) -> Result<Self, FleetError> {
-        autumn_web::fleet::resolve_key::<RocksDbEngine>(state, key)
-            .await
-            .map(Self)
+        if key.is_empty() && fleet_of(state)?.mode() == FleetMode::Slot {
+            return Err(FleetError::NoRoutingKey {
+                detail: "the tenant is empty".to_owned(),
+            });
+        }
+        let lease = autumn_web::fleet::resolve_key::<RocksDbEngine>(state, key).await?;
+        Ok(Self::scope(lease, key))
     }
+
+    /// Deletes the data of `tenant`.
+    ///
+    /// Tenant mode deletes the database. Slot mode deletes the tenant keys in each user column family.
+    /// Compaction removes the slot mode data from disk later. Older generations keep it until the prune.
+    /// Returns `true` if data was there.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`FleetError`] of the open or the delete.
+    pub async fn delete_tenant(state: &AppState, tenant: &str) -> Result<bool, FleetError> {
+        let fleet = fleet_of(state)?;
+        if fleet.mode() == FleetMode::Slot {
+            let db = Self::for_key(state, tenant).await?;
+            return db
+                .db
+                .delete_scope()
+                .await
+                .map_err(engine_error("delete tenant"));
+        }
+        let key = fleet.key_for(tenant)?;
+        fleet.delete(&key).await
+    }
+
+    /// The fleet lease. Its handle is the whole database, not the tenant scope.
+    #[must_use]
+    pub const fn lease(&self) -> &FleetLease<RocksDbEngine> {
+        &self.lease
+    }
+
+    /// Makes the value of `lease`. A slot database gets the scope of `tenant`.
+    fn scope(lease: FleetLease<RocksDbEngine>, tenant: &str) -> Self {
+        let db = if matches!(lease.key(), FleetDbKey::Slot(_)) {
+            lease.handle().scoped(tenant_prefix(tenant))
+        } else {
+            lease.handle().clone()
+        };
+        Self { lease, db }
+    }
+}
+
+/// The fleet of the app.
+fn fleet_of(state: &AppState) -> Result<DatabaseFleet<RocksDbEngine>, FleetError> {
+    autumn_web::fleet::fleet_of::<RocksDbEngine>(state).ok_or(FleetError::NoFleet {
+        engine: std::any::type_name::<RocksDbEngine>(),
+    })
 }
 
 impl std::ops::Deref for FleetRocksDb {
     type Target = RocksDb;
 
     fn deref(&self) -> &RocksDb {
-        self.0.handle()
+        &self.db
     }
 }
 
@@ -395,10 +505,26 @@ impl axum::extract::FromRequestParts<AppState> for FleetRocksDb {
         parts: &mut http::request::Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        autumn_web::fleet::resolve::<RocksDbEngine>(parts, state)
-            .await
-            .map(Self)
-            .map_err(AutumnError::from)
+        if fleet_of(state)?.mode() != FleetMode::Slot {
+            let lease = autumn_web::fleet::resolve::<RocksDbEngine>(parts, state).await?;
+            return Ok(Self {
+                db: lease.handle().clone(),
+                lease,
+            });
+        }
+        // Read the routing key once. The same text gives the slot and the prefix.
+        let tenant = match parts
+            .extensions
+            .get::<autumn_web::sharding::ShardKeyOverride>()
+        {
+            Some(key) => key.0.clone(),
+            None => {
+                autumn_web::tenancy::Tenant::from_request_parts(parts, state)
+                    .await?
+                    .0
+            }
+        };
+        Ok(Self::for_key(state, &tenant).await?)
     }
 }
 
@@ -411,10 +537,10 @@ impl axum::extract::FromRequestParts<AppState> for FleetRocksDb {
 /// path = "{bucket}/{tenant}"
 /// max_resident_bytes = 4294967296
 /// ship_every_secs = 60
-/// resident_bytes = 268435456
+/// shared_cache_bytes = 268435456
+/// shared_write_buffer_bytes = 134217728
 ///
 /// [rocksdb_fleet.engine]
-/// block_cache_bytes = 33554432
 /// write_buffer_bytes = 16777216
 /// column_families = ["events"]
 ///
@@ -423,7 +549,7 @@ impl axum::extract::FromRequestParts<AppState> for FleetRocksDb {
 /// ```
 ///
 /// The top keys are the Autumn fleet keys (`[database.fleet]`). `engine` has the `[rocksdb]` keys,
-/// except `path`, `cache` and `sessions`. The variables `AUTUMN_ROCKSDB_FLEET__ROOT` and
+/// except `path`, `cache`, `sessions` and `block_cache_bytes`. The variables `AUTUMN_ROCKSDB_FLEET__ROOT` and
 /// `AUTUMN_ROCKSDB_FLEET__OWNERSHIP__OWNER` set `root` and `ownership.owner`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -434,8 +560,10 @@ pub struct RocksDbFleetConfig {
     pub engine: RocksDbConfig,
     /// The interval between two shipped generations.
     pub ship_every: Duration,
-    /// The memory that the fleet counts for one open database.
-    pub resident_bytes: u64,
+    /// The size of the block cache that all databases share.
+    pub shared_cache_bytes: usize,
+    /// The memtable limit of all databases together.
+    pub shared_write_buffer_bytes: usize,
 }
 
 impl RocksDbFleetConfig {
@@ -446,7 +574,8 @@ impl RocksDbFleetConfig {
             fleet,
             engine: RocksDbConfig::default(),
             ship_every: DEFAULT_SHIP_EVERY,
-            resident_bytes: DEFAULT_RESIDENT_BYTES,
+            shared_cache_bytes: DEFAULT_SHARED_CACHE_BYTES,
+            shared_write_buffer_bytes: DEFAULT_SHARED_WRITE_BUFFER_BYTES,
         }
     }
 
@@ -507,22 +636,29 @@ impl RocksDbFleetConfig {
             }
             Some(_) => return Err(ConfigError(format!("{section}.engine must be a table"))),
         };
-        let ship_every = match table.remove("ship_every_secs") {
-            None => DEFAULT_SHIP_EVERY,
-            Some(value) => Duration::from_secs(
-                value
-                    .as_integer()
-                    .and_then(|v| u64::try_from(v).ok())
-                    .ok_or_else(|| bad("ship_every_secs", &"must be a whole number of seconds"))?,
-            ),
-        };
-        let resident_bytes = match table.remove("resident_bytes") {
-            None => DEFAULT_RESIDENT_BYTES,
+        let mut whole = |key: &str, default: u64| match table.remove(key) {
+            None => Ok(default),
             Some(value) => value
                 .as_integer()
                 .and_then(|v| u64::try_from(v).ok())
-                .ok_or_else(|| bad("resident_bytes", &"must be a whole number"))?,
+                .ok_or_else(|| bad(key, &"must be a whole number")),
         };
+        let ship_every =
+            Duration::from_secs(whole("ship_every_secs", DEFAULT_SHIP_EVERY.as_secs())?);
+        let bytes = |key: &str, value: u64| {
+            usize::try_from(value).map_err(|_| bad(key, &"is too large for this platform"))
+        };
+        let shared_cache_bytes = bytes(
+            "shared_cache_bytes",
+            whole("shared_cache_bytes", DEFAULT_SHARED_CACHE_BYTES as u64)?,
+        )?;
+        let shared_write_buffer_bytes = bytes(
+            "shared_write_buffer_bytes",
+            whole(
+                "shared_write_buffer_bytes",
+                DEFAULT_SHARED_WRITE_BUFFER_BYTES as u64,
+            )?,
+        )?;
         let fleet: DatabaseFleetConfig = toml::Value::Table(table)
             .try_into()
             .map_err(|err| bad("fleet", &err))?;
@@ -530,7 +666,8 @@ impl RocksDbFleetConfig {
             fleet,
             engine,
             ship_every,
-            resident_bytes,
+            shared_cache_bytes,
+            shared_write_buffer_bytes,
         };
         config.validate_section(section)?;
         Ok(config)
@@ -550,8 +687,24 @@ impl RocksDbFleetConfig {
         if self.fleet.root.trim().is_empty() {
             return fail("root", "must be a directory");
         }
-        if self.resident_bytes == 0 {
-            return fail("resident_bytes", "must be 1 or more");
+        if self.shared_cache_bytes == 0 {
+            return fail("shared_cache_bytes", "must be 1 or more");
+        }
+        if self.shared_write_buffer_bytes == 0 {
+            return fail("shared_write_buffer_bytes", "must be 1 or more");
+        }
+        let budget = self.fleet.max_resident_bytes;
+        if budget > 0 && u64::try_from(self.shared_cache_bytes).is_ok_and(|cache| budget <= cache) {
+            return fail(
+                "max_resident_bytes",
+                "must be larger than `shared_cache_bytes`: the shared cache counts against the budget",
+            );
+        }
+        if self.engine.block_cache_bytes.is_some() {
+            return fail(
+                "engine.block_cache_bytes",
+                "must not be set: the fleet shares one block cache. Set `shared_cache_bytes`",
+            );
         }
         if self.ship_every.is_zero() {
             return fail("ship_every_secs", "must be 1 or more");
@@ -578,7 +731,8 @@ impl RocksDbFleetConfig {
     pub fn engine(&self) -> RocksDbEngine {
         RocksDbEngine::new(self.engine.clone())
             .ship_every(self.ship_every)
-            .resident_bytes(self.resident_bytes)
+            .shared_cache_bytes(self.shared_cache_bytes)
+            .shared_write_buffer_bytes(self.shared_write_buffer_bytes)
     }
 }
 
