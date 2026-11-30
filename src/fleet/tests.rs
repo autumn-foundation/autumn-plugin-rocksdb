@@ -593,8 +593,10 @@ async fn open_databases_share_one_cache_and_report_their_memory() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_engine_ignores_the_block_cache_of_the_template() {
     let scratch = tempfile::tempdir().unwrap();
-    let mut template = RocksDbConfig::default();
-    template.block_cache_bytes = Some(1024);
+    let template = RocksDbConfig {
+        block_cache_bytes: Some(1024),
+        ..RocksDbConfig::default()
+    };
     let engine = RocksDbEngine::new(template).shared_cache_bytes(3 * 1024 * 1024);
     let fleet =
         DatabaseFleet::with_engine(&fleet_config(&scratch.path().join("f")), engine).unwrap();
@@ -726,6 +728,12 @@ async fn a_tenant_delete_needs_a_fleet() {
     assert!(matches!(err, FleetError::NoFleet { .. }), "{err}");
 }
 
+/// The file name end of a RocksDB data file. RocksDB writes it in lower case.
+const SST: &str = ".sst";
+
+/// The file name end of a RocksDB write-ahead log file.
+const LOG: &str = ".log";
+
 /// Every file under `dir`.
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -793,7 +801,7 @@ async fn a_second_generation_ships_only_the_new_files() {
     let old_ssts: Vec<&String> = old
         .iter()
         .map(|(n, _)| n)
-        .filter(|n| n.ends_with(".sst"))
+        .filter(|n| n.ends_with(SST))
         .collect();
     assert!(!old_ssts.is_empty(), "{old:?}");
     for sst in &old_ssts {
@@ -806,13 +814,13 @@ async fn a_second_generation_ships_only_the_new_files() {
         .map(|(n, _)| n)
         .collect();
     assert_eq!(shipped.len(), second.shipped, "{shipped:?}");
-    assert!(shipped.iter().any(|n| n.ends_with(".sst")), "{shipped:?}");
+    assert!(shipped.iter().any(|n| n.ends_with(SST)), "{shipped:?}");
     for name in &shipped {
-        let new_sst = name.ends_with(".sst") && !old_ssts.contains(name);
+        let new_sst = name.ends_with(SST) && !old_ssts.contains(name);
         let metadata = name.starts_with("MANIFEST-")
             || name.starts_with("OPTIONS-")
             || name.as_str() == "CURRENT"
-            || name.ends_with(".log");
+            || name.ends_with(LOG);
         assert!(new_sst || metadata, "{name} shipped again");
     }
     assert!(second.reused >= old_ssts.len(), "{second:?}");

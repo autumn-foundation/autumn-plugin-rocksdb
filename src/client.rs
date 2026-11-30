@@ -268,14 +268,13 @@ impl RocksDb {
 
     /// The key that RocksDB stores for the user key `key`.
     fn stored(&self, key: &[u8]) -> Vec<u8> {
-        match &self.scope {
-            Some(scope) => [scope, key].concat(),
-            None => key.to_vec(),
-        }
+        self.scope
+            .as_ref()
+            .map_or_else(|| key.to_vec(), |scope| [scope, key].concat())
     }
 
     /// Refuses an operation that sees the whole database in a tenant scope.
-    fn check_unscoped(&self, operation: &'static str) -> Result<(), RocksDbError> {
+    const fn check_unscoped(&self, operation: &'static str) -> Result<(), RocksDbError> {
         if self.scope.is_some() {
             return Err(RocksDbError::NotSupported { operation });
         }
@@ -959,10 +958,10 @@ impl Scan {
         {
             db.check_key(key)?;
         }
-        let (bounds, strip) = match &db.scope {
-            Some(scope) => (Bounds::new(&range.scoped(scope)), scope.len()),
-            None => (Bounds::new(&range), 0),
-        };
+        let (bounds, strip) = db.scope.as_ref().map_or_else(
+            || (Bounds::new(&range), 0),
+            |scope| (Bounds::new(&range.scoped(scope)), scope.len()),
+        );
         if bounds.is_empty() {
             return Ok(Page::default());
         }
@@ -1078,19 +1077,27 @@ impl Batch {
             };
         }
         let sync = db.config().sync_writes;
-        let scope = db.scope.clone();
+        // The checks use the user keys. RocksDB gets the stored keys.
+        let writes: Vec<Write> = writes
+            .into_iter()
+            .map(|write| match write {
+                Write::Put { cf, key, value } => Write::Put {
+                    cf,
+                    key: db.stored(&key),
+                    value,
+                },
+                Write::Delete { cf, key } => Write::Delete {
+                    cf,
+                    key: db.stored(&key),
+                },
+            })
+            .collect();
         db.call(move |db| {
-            let stored = |key: &[u8]| match &scope {
-                Some(scope) => [scope, key].concat(),
-                None => key.to_vec(),
-            };
             let mut batch = WriteBatch::default();
             for write in &writes {
                 match write {
-                    Write::Put { cf, key, value } => {
-                        batch.put_cf(handle(db, cf)?, stored(key), value);
-                    }
-                    Write::Delete { cf, key } => batch.delete_cf(handle(db, cf)?, stored(key)),
+                    Write::Put { cf, key, value } => batch.put_cf(handle(db, cf)?, key, value),
+                    Write::Delete { cf, key } => batch.delete_cf(handle(db, cf)?, key),
                 }
             }
             let mut options = WriteOptions::default();

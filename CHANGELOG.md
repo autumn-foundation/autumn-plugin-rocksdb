@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Changed
+
+- **Breaking:** `[rocksdb_fleet]` has no `resident_bytes` key and refuses
+  `engine.block_cache_bytes`. `RocksDbEngine::resident_bytes` and
+  `DEFAULT_RESIDENT_BYTES` are gone. The engine measures the memory of each
+  database.
+- **Breaking:** `FleetRocksDb` has private fields. Use `FleetRocksDb::lease`.
+
+### Added
+
+- All databases of a fleet share one block cache and one write buffer manager:
+  the keys `shared_cache_bytes` and `shared_write_buffer_bytes`.
+- In slot mode, `FleetRocksDb` is a tenant scope. Each key gets
+  `tenant_prefix(tenant)`. Scans never read the keys of another tenant.
+- `FleetRocksDb::delete_tenant`: tenant mode deletes the database. Slot mode
+  deletes only the tenant keys.
+- Tests: the fleet kit in slot mode, the `421` of a non-owner, a takeover with
+  no volume and incremental shipping of generations.
+
 ## [0.4.0] - 2026-11-20
 
 ### Changed

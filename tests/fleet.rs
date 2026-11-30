@@ -52,13 +52,15 @@ async fn values(db: FleetRocksDb) -> AutumnResult<Json<Vec<String>>> {
 }
 
 fn header_tenancy() -> AutumnConfig {
-    let mut config = AutumnConfig::default();
-    config.profile = Some("test".into());
+    let mut config = AutumnConfig {
+        profile: Some("test".into()),
+        ..AutumnConfig::default()
+    };
     config.security.csrf.enabled = false;
     config.tenancy.enabled = true;
-    config.tenancy.source = "header".to_owned();
+    "header".clone_into(&mut config.tenancy.source);
     config.tenancy.header_trust = Some(autumn_web::config::TenantHeaderTrust::AnyClient);
-    config.tenancy.header_name = "x-tenant-id".to_owned();
+    "x-tenant-id".clone_into(&mut config.tenancy.header_name);
     config
 }
 
@@ -73,17 +75,13 @@ fn control_pool(dir: &FsPath) -> Pool<RuntimeConnection> {
 
 fn fleet_config(root: &FsPath, mode: FleetMode, restore_missing: bool) -> DatabaseFleetConfig {
     let mut table = toml::Table::new();
-    table.insert(
-        "mode".to_owned(),
-        toml::Value::String(match mode {
-            FleetMode::Slot => "slot".to_owned(),
-            _ => "tenant".to_owned(),
-        }),
-    );
+    table.insert("mode".to_owned(), "tenant".into());
     table.insert("root".to_owned(), root.display().to_string().into());
     table.insert("create_on_demand".to_owned(), true.into());
     table.insert("restore_missing".to_owned(), restore_missing.into());
-    toml::Value::Table(table).try_into().unwrap()
+    let mut config: DatabaseFleetConfig = toml::Value::Table(table).try_into().unwrap();
+    config.mode = mode;
+    config
 }
 
 fn fleet(root: &FsPath, mode: FleetMode, restore_missing: bool) -> DatabaseFleet<RocksDbEngine> {

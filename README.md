@@ -253,7 +253,7 @@ pub async fn run() {
 # fn main() {}
 ```
 
-The plugin reads `[rocksdb_fleet]`. The top keys are the Autumn fleet keys, as in `[database.fleet]`. `engine` has the `[rocksdb]` keys, except `path`, `cache` and `sessions`:
+The plugin reads `[rocksdb_fleet]`. The top keys are the Autumn fleet keys, as in `[database.fleet]`. `engine` has the `[rocksdb]` keys, except `path`, `cache`, `sessions` and `block_cache_bytes`:
 
 ```toml
 [rocksdb_fleet]
@@ -262,11 +262,11 @@ root = "data/tenants"
 create_on_demand = true
 max_resident_bytes = 4294967296      # the memory budget of all open databases
 ship_every_secs = 60                 # the interval between two replica generations
-resident_bytes = 134217728           # the memory that one open database counts
+shared_cache_bytes = 268435456       # one block cache for all databases
+shared_write_buffer_bytes = 134217728 # the memtable limit of all databases together
 
 [rocksdb_fleet.engine]
 column_families = ["orders"]
-block_cache_bytes = 16777216
 write_buffer_bytes = 16777216
 
 [rocksdb_fleet.ownership]
@@ -276,10 +276,14 @@ owner = "host-a"
 `AUTUMN_ROCKSDB_FLEET__ROOT` and `AUTUMN_ROCKSDB_FLEET__OWNERSHIP__OWNER` set `root` and `ownership.owner`.
 
 - The extractor opens the database of the request tenant. It gives `400` with no tenant and `421` when another host owns the slot. In a job, use `FleetRocksDb::for_key(&state, tenant)`.
+- In slot mode, the tenants of one slot share a database. `FleetRocksDb` is then a tenant scope. Each key gets the prefix `tenant_prefix(tenant)`: the tenant UTF-8 bytes and `0xFF`. `Keyspace`, `Scan` and `Batch` add and remove the prefix. A scan never reads the keys of another tenant. A scope refuses `with_db` and `checkpoint`. `FleetRocksDb::lease().handle()` is the whole database.
+- `FleetRocksDb::delete_tenant(&state, tenant)` deletes the data of a tenant. Tenant mode deletes the database. Slot mode deletes only the tenant keys. Compaction removes them from disk later. Older generations keep them until the prune.
+- All open databases share one block cache and one write buffer manager. The memory of a database is its memtables, its table readers and an equal share of the cache. The fleet budget closes idle databases with it. `max_resident_bytes` must be larger than `shared_cache_bytes`.
 - Each database has the column family `autumn_fleet` (`FLEET_CF`). It holds the tenant key and the ownership epoch. A database of another key, or of a newer epoch, does not open. The user API refuses this column family.
 - A snapshot of an open database is a RocksDB checkpoint. A snapshot of a closed database copies its files, without `LOCK` and the info logs.
+- Replication uses Autumn generations. Core ships only files with a new content hash. RocksDB never changes an SST file, so a small write ships its new SST file and the `MANIFEST`. The RPO is `ship_every_secs`. A new host with no volume restores the newest generation.
 - The plugin closes idle databases, and all databases at shutdown, in each role.
-- The engine passes the Autumn fleet conformance kit (`autumn_web::plugin_conformance::fleet`).
+- The engine passes the Autumn fleet conformance kit (`autumn_web::plugin_conformance::fleet`) in tenant mode and in slot mode.
 
 ## Operations
 

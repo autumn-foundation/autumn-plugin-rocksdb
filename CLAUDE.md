@@ -36,7 +36,7 @@ The MSRV is 1.97. The first build compiles RocksDB from C++ source. It takes 10 
 | `session` | glue | `RocksSessionStore`: the Autumn `SessionStore` backend. |
 | `plugin` | glue | `RocksDbPlugin`, the extractor and the metrics source. |
 | `health` | glue | The readiness check. |
-| `fleet` | glue | `RocksDbEngine`, `RocksDbFleetPlugin` and `FleetRocksDb` (feature `fleet`): one database for each tenant or slot. |
+| `fleet` | glue | `RocksDbEngine`, `RocksDbFleetPlugin` and `FleetRocksDb` (feature `fleet`): one database for each tenant or slot. Shared memory, tenant scopes in slot mode. |
 
 Each module has a `# Contract` doc section. Change the contract first. Then change the tests. Then change the code.
 
@@ -56,6 +56,7 @@ Each module has a `# Contract` doc section. Change the contract first. Then chan
 - Keep `Debug` output free of `detail`, keys and values.
 - `rocksdb` makes the database directory on the real file system before each open, also for `:memory:`.
 - Column families with the `autumn_` prefix belong to the plugin. The user API refuses them.
+- In slot mode, a tenant scope adds `tenant_prefix` to each user key. Do not add an API that reads outside the scope.
 - Metric names start with `rocksdb_`. They must not start with `autumn_`.
 - No test uses the network. Tests use `:memory:` or a temporary directory.
 
@@ -66,6 +67,7 @@ Each module has a `# Contract` doc section. Change the contract first. Then chan
 - `AppState::set_cache` sets a process-wide cache. Each `TestApp` build clears it. Tests must not assert on `global_cache()`.
 - Do not use `sleep` to test a TTL. Write an envelope with a past expiry through `internal_cf`.
 - Tests must pass for a user that is not root. CI does not run as root.
+- `tests/fleet.rs` tests ownership, takeover and slot isolation over HTTP. It uses a SQLite control database.
 - A slow call for timeout tests: `db.with_db(|_| { std::thread::sleep(..); Ok(()) })`.
 
 ## Documentation style

@@ -485,7 +485,7 @@ impl FleetRocksDb {
 
 /// The fleet of the app.
 fn fleet_of(state: &AppState) -> Result<DatabaseFleet<RocksDbEngine>, FleetError> {
-    autumn_web::fleet::fleet_of::<RocksDbEngine>(state).ok_or(FleetError::NoFleet {
+    autumn_web::fleet::fleet_of::<RocksDbEngine>(state).ok_or_else(|| FleetError::NoFleet {
         engine: std::any::type_name::<RocksDbEngine>(),
     })
 }
@@ -636,12 +636,13 @@ impl RocksDbFleetConfig {
             }
             Some(_) => return Err(ConfigError(format!("{section}.engine must be a table"))),
         };
-        let mut whole = |key: &str, default: u64| match table.remove(key) {
-            None => Ok(default),
-            Some(value) => value
-                .as_integer()
-                .and_then(|v| u64::try_from(v).ok())
-                .ok_or_else(|| bad(key, &"must be a whole number")),
+        let mut whole = |key: &str, default: u64| {
+            table.remove(key).map_or(Ok(default), |value| {
+                value
+                    .as_integer()
+                    .and_then(|v| u64::try_from(v).ok())
+                    .ok_or_else(|| bad(key, &"must be a whole number"))
+            })
         };
         let ship_every =
             Duration::from_secs(whole("ship_every_secs", DEFAULT_SHIP_EVERY.as_secs())?);
