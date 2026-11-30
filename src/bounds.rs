@@ -7,6 +7,7 @@
 //! - [`Bounds::new`] joins a prefix, an inclusive start, an exclusive end and an exclusive cursor.
 //!   The lower bound is inclusive. The upper bound is exclusive. `None` means "no upper bound".
 //! - A key is in the bounds only if it satisfies each given condition.
+//! - [`Range::scoped`] adds a scope prefix to each condition. Each key in its bounds starts with the scope.
 
 /// The key range of one scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,20 @@ pub(crate) struct Range {
     pub(crate) end: Option<Vec<u8>>,
     /// Each key is larger than this key. The cursor of the last page.
     pub(crate) after: Option<Vec<u8>>,
+}
+
+impl Range {
+    /// Adds `scope` before each condition. With no prefix, the prefix becomes `scope`.
+    pub(crate) fn scoped(&self, scope: &[u8]) -> Self {
+        let add = |key: &Option<Vec<u8>>| key.as_ref().map(|key| [scope, key].concat());
+        let prefix = self.prefix.as_deref().unwrap_or_default();
+        Self {
+            prefix: Some([scope, prefix].concat()),
+            start: add(&self.start),
+            end: add(&self.end),
+            after: add(&self.after),
+        }
+    }
 }
 
 impl Bounds {

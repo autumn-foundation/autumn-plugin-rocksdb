@@ -210,3 +210,40 @@ fn a_read_only_open_of_a_missing_database_gives_the_open_error() {
     let err = open(&config, &[]).err().unwrap();
     assert!(matches!(err, RocksDbError::Database { .. }), "{err}");
 }
+
+#[cfg(feature = "fleet")]
+#[test]
+fn databases_share_the_block_cache_and_the_write_buffers() {
+    let memory = SharedMemory::new(8 * 1024 * 1024, 4 * 1024 * 1024);
+    let mut config = RocksDbConfig::default();
+    config.block_cache_bytes = Some(1024);
+    let first = open_shared(&config, &[], Some(&memory)).unwrap();
+    let second = open_shared(&config, &[], Some(&memory)).unwrap();
+    for opened in [&first, &second] {
+        assert_eq!(
+            opened
+                .db
+                .property_int_value("rocksdb.block-cache-capacity")
+                .unwrap(),
+            Some(8 * 1024 * 1024)
+        );
+    }
+    let before = memory.write_buffer_usage();
+    second.db.put(b"k", vec![7_u8; 256 * 1024]).unwrap();
+    assert!(memory.write_buffer_usage() > before);
+    let cached = memory.cache_usage();
+    second.db.flush().unwrap();
+    second.db.get(b"k").unwrap();
+    assert!(memory.cache_usage() > cached);
+    assert_eq!(
+        first
+            .db
+            .property_int_value("rocksdb.block-cache-usage")
+            .unwrap(),
+        second
+            .db
+            .property_int_value("rocksdb.block-cache-usage")
+            .unwrap(),
+    );
+    assert!(format!("{memory:?}").contains("SharedMemory"));
+}

@@ -129,3 +129,48 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_scope_adds_its_prefix_to_each_key() {
+    let scoped = range(None, Some(b"s"), Some(b"t"), Some(b"a")).scoped(b"x\xFF");
+    assert_eq!(scoped.prefix.as_deref(), Some(&b"x\xFF"[..]));
+    assert_eq!(scoped.start.as_deref(), Some(&b"x\xFFs"[..]));
+    assert_eq!(scoped.end.as_deref(), Some(&b"x\xFFt"[..]));
+    assert_eq!(scoped.after.as_deref(), Some(&b"x\xFFa"[..]));
+    let scoped = range(Some(b"p"), None, None, None).scoped(b"x\xFF");
+    assert_eq!(scoped.prefix.as_deref(), Some(&b"x\xFFp"[..]));
+    assert_eq!(scoped.start, None);
+}
+
+proptest! {
+    #[test]
+    fn a_scoped_range_holds_only_keys_of_the_scope(
+        scope in small_key(),
+        prefix in proptest::option::of(small_key()),
+        start in proptest::option::of(small_key()),
+        end in proptest::option::of(small_key()),
+        after in proptest::option::of(small_key()),
+        key in small_key(),
+    ) {
+        let range = Range { prefix, start, end, after };
+        let bounds = Bounds::new(&range.scoped(&scope));
+        if bounds.contains(&key) {
+            prop_assert!(key.starts_with(&scope));
+        }
+    }
+
+    #[test]
+    fn a_scoped_range_matches_the_range_on_the_key_without_the_scope(
+        scope in small_key(),
+        prefix in proptest::option::of(small_key()),
+        start in proptest::option::of(small_key()),
+        end in proptest::option::of(small_key()),
+        after in proptest::option::of(small_key()),
+        key in small_key(),
+    ) {
+        let range = Range { prefix, start, end, after };
+        let scoped = Bounds::new(&range.scoped(&scope));
+        let stored = [scope.as_slice(), key.as_slice()].concat();
+        prop_assert_eq!(scoped.contains(&stored), Bounds::new(&range).contains(&key));
+    }
+}

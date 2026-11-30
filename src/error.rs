@@ -102,8 +102,8 @@ pub enum RocksDbError {
         /// The key of the large entry.
         key: Vec<u8>,
     },
-    /// The operation needs a database on disk.
-    #[error("{operation} is not supported for an in-memory database")]
+    /// The plugin does not support the operation here: in an in-memory database or in a tenant scope.
+    #[error("{operation} is not supported")]
     #[non_exhaustive]
     NotSupported {
         /// The operation.
