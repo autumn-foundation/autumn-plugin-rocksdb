@@ -14,7 +14,7 @@ An [Autumn](https://github.com/autumn-foundation/autumn) plugin for [RocksDB](ht
 
 ```toml
 [dependencies]
-autumn-plugin-rocksdb = "0.4"
+autumn-plugin-rocksdb = "0.5"
 ```
 
 ```rust,no_run
@@ -225,7 +225,7 @@ The `fleet` feature gives each tenant (or each slot) its own RocksDB database. A
 
 ```toml
 [dependencies]
-autumn-plugin-rocksdb = { version = "0.4", features = ["fleet"] }
+autumn-plugin-rocksdb = { version = "0.5", features = ["fleet"] }
 ```
 
 ```rust,no_run
@@ -278,7 +278,7 @@ owner = "host-a"
 - The extractor opens the database of the request tenant. It gives `400` with no tenant and `421` when another host owns the slot. In a job, use `FleetRocksDb::for_key(&state, tenant)`.
 - In slot mode, the tenants of one slot share a database. `FleetRocksDb` is then a tenant scope. Each key gets the prefix `tenant_prefix(tenant)`: the tenant UTF-8 bytes and `0xFF`. `Keyspace`, `Scan` and `Batch` add and remove the prefix. A scan never reads the keys of another tenant. A scope refuses `with_db` and `checkpoint`. `close` does nothing in a scope. `FleetRocksDb` gives no handle to the whole slot database.
 - The slot mode extractor reads the routing key once: the `ShardKeyOverride`, then the tenant. The same text gives the slot and the prefix. The `Tenant` extractor of Autumn also reads custom domains.
-- A slot database has a layout stamp in `autumn_fleet`. A slot database of version 0.4 has keys without a tenant prefix. The fleet refuses to open it if it has keys. To upgrade, read its data with version 0.4. Delete the slot databases. Then write the data again with this version.
+- A slot database has a layout stamp in `autumn_fleet`. A slot database of version 0.4 has keys without a tenant prefix. The fleet refuses to open it if it has keys. To upgrade, read its data with version 0.4. Delete the slot databases. Then write the data again with version 0.5.
 - `FleetRocksDb::delete_tenant(&state, tenant)` deletes the data of a tenant. Tenant mode deletes the database. Slot mode deletes only the tenant keys. It makes no missing slot database. Compaction removes the keys from disk later. Older generations keep them until the prune.
 - All open databases share one block cache and one write buffer manager. Memtable arena blocks are 64 KiB.
 - The fleet counts the memtable bytes of each open database. Above `max_resident_bytes`, it closes idle databases. The shared cache has a fixed size and does not count. Set `max_resident_bytes` to 0 or to at least `shared_write_buffer_bytes`.
