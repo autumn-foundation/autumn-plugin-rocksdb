@@ -1,6 +1,6 @@
 [package]
 name = "autumn-plugin-rocksdb"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.97"
 description = "Autumn plugin: a RocksDB key-value store, cache and session store for Autumn apps."

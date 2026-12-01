@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## [0.5.0] - 2026-11-30
+
+Fleets of RocksDB databases share memory. In slot mode, each tenant has a key
+scope. Slot databases of 0.4 with keys need a migration: see the first entry.
+
 ### Changed
 
 - **Breaking:** In slot mode, each key of `FleetRocksDb` gets the prefix
