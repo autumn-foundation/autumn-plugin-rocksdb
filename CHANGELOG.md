@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added
+
+- Feature `lake`: `lake::RocksLakeSink`, a `LakeSink` of the Autumn fleet lake
+  (ADR 0040 §6). It copies the replicas of a SQLite fleet into a RocksDB column
+  family. The lake stays between loads: `has` and `keep` skip unchanged
+  members, and `finish` removes members that left the fleet. Each member is
+  one atomic write. The sink takes slot databases.
+- `lake::catalog`, `lake::LakeRow`, `lake::table_prefix` and
+  `lake::member_prefix` read the lake.
+- Config key `lake`. With `true`, the plugin opens the reserved column family
+  `autumn_lake` (`LAKE_CF`), the catalog of the lake.
+
+### Changed
+
+- `serde_json` gets the `float_roundtrip` feature, so a real in a lake row reads
+  back exactly.
+
 ## [0.5.0] - 2026-11-30
 
 Fleets of RocksDB databases share memory. In slot mode, each tenant has a key

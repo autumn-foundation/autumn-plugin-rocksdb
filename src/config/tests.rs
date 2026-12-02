@@ -44,6 +44,7 @@ fn defaults_are_safe() {
     assert!(!config.sync_writes);
     assert!(!config.cache);
     assert!(!config.sessions);
+    assert!(!config.lake);
     assert_eq!(config.session_ttl_secs, None);
     assert_eq!(config.cache_ttl_secs, 86_400);
     assert_eq!(config.max_batch_bytes, 64 * 1024 * 1024);
@@ -184,6 +185,7 @@ fn variables_override_all_files() {
         .with("AUTUMN_ROCKSDB__TIMEOUT_MS", " 42 ")
         .with("AUTUMN_ROCKSDB__CACHE", "true")
         .with("AUTUMN_ROCKSDB__SESSIONS", "1")
+        .with("AUTUMN_ROCKSDB__LAKE", "true")
         .with("AUTUMN_ROCKSDB__HEALTH_CHECK", "0")
         .with("AUTUMN_ROCKSDB__COLUMN_FAMILIES", "a, b,,c")
         .with("AUTUMN_ROCKSDB__MAX_OPEN_FILES", "-1")
@@ -194,6 +196,7 @@ fn variables_override_all_files() {
     assert_eq!(config.timeout_ms, 42);
     assert!(config.cache);
     assert!(config.sessions);
+    assert!(config.lake);
     assert!(!config.health_check);
     assert_eq!(config.column_families, ["a", "b", "c"]);
     assert_eq!(config.max_open_files, Some(-1));

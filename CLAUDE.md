@@ -37,6 +37,9 @@ The MSRV is 1.97. The first build compiles RocksDB from C++ source. It takes 10 
 | `plugin` | glue | `RocksDbPlugin`, the extractor and the metrics source. |
 | `health` | glue | The readiness check. |
 | `fleet` | glue | `RocksDbEngine`, `RocksDbFleetPlugin` and `FleetRocksDb` (feature `fleet`): one database for each tenant or slot. The databases share memory. In slot mode, each tenant has a key scope. |
+| `lake` | glue | `RocksLakeSink` (feature `lake`): the Autumn `LakeSink`. It copies the replicas of a SQLite fleet into one column family. |
+| `lake::codec` | pure | Lake row keys, row values and `SQLite` literals. |
+| `lake::source` | glue | Reads the tables and rows of one restored `SQLite` file. |
 
 Each module has a `# Contract` doc section. Change the contract first. Then change the tests. Then change the code.
 
@@ -57,6 +60,8 @@ Each module has a `# Contract` doc section. Change the contract first. Then chan
 - `rocksdb` makes the database directory on the real file system before each open, also for `:memory:`.
 - Column families with the `autumn_` prefix belong to the plugin. The user API refuses them.
 - In slot mode, a tenant scope adds `tenant_prefix` to each user key. Do not add an API that reads outside the scope.
+- A lake keeps its catalog in `autumn_lake` under `<cf> 0xFF`. Each member is one atomic write.
+- `LakeMember` is `#[non_exhaustive]`. Unit tests call `RocksLakeSink::ingest`, not `add`.
 - Metric names start with `rocksdb_`. They must not start with `autumn_`.
 - No test uses the network. Tests use `:memory:` or a temporary directory.
 
@@ -68,6 +73,7 @@ Each module has a `# Contract` doc section. Change the contract first. Then chan
 - Do not use `sleep` to test a TTL. Write an envelope with a past expiry through `internal_cf`.
 - Tests must pass for a user that is not root. CI does not run as root.
 - `tests/fleet.rs` tests ownership, takeover and slot isolation over HTTP. It uses a SQLite control database.
+- `tests/lake.rs` runs `FleetLake::load` over a SQLite fleet that ships to a local directory.
 - A slow call for timeout tests: `db.with_db(|_| { std::thread::sleep(..); Ok(()) })`.
 
 ## Documentation style

@@ -40,6 +40,7 @@
 //! - [`RocksDb`] and [`Keyspace`]: reads, writes, JSON values, scans in pages and atomic batches.
 //! - [`RocksCache`]: the Autumn app cache in RocksDB. Set `cache = true`. Each entry expires.
 //! - [`RocksSessionStore`]: the Autumn session store in RocksDB. Set `sessions = true`.
+//! - `lake::RocksLakeSink` (feature `lake`): loads the replicas of an Autumn `SQLite` fleet into RocksDB.
 //! - A readiness check, Prometheus metrics and a flush at shutdown.
 //!
 //! # Limits
@@ -65,6 +66,8 @@ mod error;
 #[cfg(feature = "fleet")]
 pub mod fleet;
 mod health;
+#[cfg(feature = "lake")]
+pub mod lake;
 mod metrics;
 mod open;
 mod plugin;
@@ -74,7 +77,7 @@ pub use cache::RocksCache;
 pub use client::{Batch, Entry, Keyspace, Page, RocksDb, Scan};
 pub use config::{AccessMode, Compression, ConfigError, RocksDbConfig};
 pub use error::{ErrorKind, RocksDbError, RocksDbResultExt};
-pub use open::{CACHE_CF, Database, FLEET_CF, SESSIONS_CF};
+pub use open::{CACHE_CF, Database, FLEET_CF, LAKE_CF, SESSIONS_CF};
 pub use plugin::{PLUGIN_NAME, RocksDbPlugin};
 /// The `rocksdb` crate that the plugin uses. Use it in setup hooks and in `with_db`.
 pub use rocksdb;

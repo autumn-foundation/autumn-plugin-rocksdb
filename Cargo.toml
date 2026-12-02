@@ -24,6 +24,8 @@ snappy = ["rocksdb/snappy"]
 zlib = ["rocksdb/zlib"]
 # A fleet of RocksDB databases: one database for each tenant or slot.
 fleet = ["autumn-web/db"]
+# `RocksLakeSink`: loads the replicas of an Autumn SQLite fleet into RocksDB.
+lake = ["autumn-web/sqlite"]
 
 [dependencies]
 # No default features: the host app selects the Autumn features.
@@ -32,7 +34,7 @@ axum = { version = "0.8", default-features = false }
 http = "1"
 rocksdb = { version = "0.25", default-features = false, features = ["bindgen-runtime"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
@@ -47,7 +49,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [package.metadata.docs.rs]
 # `fleet` needs an Autumn database backend. The app selects it.
-features = ["lz4", "zstd", "snappy", "zlib", "fleet", "autumn-web/sqlite"]
+features = ["lz4", "zstd", "snappy", "zlib", "fleet", "lake", "autumn-web/sqlite"]
 
 [lints.rust]
 unsafe_code = "forbid"

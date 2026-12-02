@@ -156,6 +156,7 @@ Ideas 30 (replication) and 32 (more than one database) are in scope through the 
 | `plugin` | glue | `RocksDbPlugin`, the extractor and the metrics source. |
 | `health` | glue | The readiness check. |
 | `fleet` | glue | `RocksDbEngine`, `RocksDbFleetPlugin` and `FleetRocksDb` (feature `fleet`). |
+| `lake` | glue | `RocksLakeSink` (feature `lake`). See section 9. |
 
 ## 6. TDD plan
 
@@ -291,3 +292,54 @@ Four review agents read the change. Each finding got a test first, then a fix.
 | Security | `close` in a scope closed the slot for all tenants. `lease()` gave the whole slot. Keys of 0.4 could fall in a tenant scope. | `close` does nothing in a scope. `lease()` is gone. The layout stamp. |
 | RocksDB | Stale cache blocks kept the budget full. Large arena blocks filled the shared write buffer limit. A closed copy kept old `OPTIONS` files. | The cache does not count. 64 KiB arena blocks. Only the newest `OPTIONS` file. |
 | Tests and docs | A weak shipping test. No test for the override and the README config. | Values that do not compress. New tests. |
+
+## 9. Fleet lake
+
+Autumn ADR 0040 §6 gives the `LakeSink` seam. Core runs the inclusion rule (tombstones, markers, `as_of`) and restores each included member. A sink builds the lake. The plugin gives `RocksLakeSink`: a lake in a RocksDB column family.
+
+### 9.1 Brainstorming
+
+1. Copy each table of each restored member into a user column family.
+2. Keep the lake between loads. `has` and `keep` skip members whose generation did not change.
+3. A catalog of one manifest for each member: the generation, the table row counts and the table filter.
+4. Put the catalog in a reserved column family, `autumn_lake`.
+5. Read the lake with the user API: `Scan`, prefixes and a row decoder.
+6. Take slot databases. Key each row by its member.
+7. A table filter, as `FleetLake::with_tables` gives the `SQLite` lake.
+8. Write a Parquet file. (Out of scope: a Parquet sink does not need RocksDB.)
+9. Load the replicas of a RocksDB fleet. (Out of scope for Autumn 0.11: see 9.4.)
+
+### 9.2 Reverse brainstorming
+
+| How to make it fail | Countermeasure |
+|---------------------|----------------|
+| Leave part of a member after a failed `add`. | One `WriteBatch` for each member: range deletes of the old rows, the new rows, the manifest. A failure writes nothing. |
+| Keep a deleted tenant for ever. | `finish` removes each member that got neither `add` nor `keep`, in one batch. |
+| Keep the old rows of a table that the member dropped. | `add` deletes the rows of each table in the old manifest and in the new file. |
+| Let the rows of tenant `a` fall into the prefix of tenant `ab`. | The separator is `0xFF`. UTF-8 never has it. |
+| Keep a member with a stale table filter. | `has` compares the filter too. |
+| Miss a commit in the same WAL generation. | `has` compares the whole `LakeGeneration`: the id, the WAL position and the time. |
+| Lose a real in JSON. | `serde_json` with `float_roundtrip`. Non-finite reals and blobs have tagged forms. |
+| Lose text with a NUL. `quote()` stops at a NUL. | Read text as hex, as Autumn's own lake does. |
+| Fill the memory with one huge member. | `with_max_member_bytes`, 256 MiB by default. The key and value size limits apply to each row. |
+| Starve the handlers during a long load. | The load holds one call slot only. |
+| Write into a closed database. | Each step checks the shutdown and fails the load with `LakeError::Persist`. |
+| Change the lake through a fleet database. | `[rocksdb_fleet] engine.lake` is refused. |
+| Log tenant data. | Errors hold the error kind and the member name. No values. |
+
+### 9.3 Six thinking hats
+
+- **White hat.** `LakeSink` has `add`, `has`, `keep`, `finish` and `TAKES_SLOTS`. Core calls the sink on one blocking thread. `LakeMember` is `#[non_exhaustive]`. In Autumn 0.11, a member is a checkpointed `SQLite` file with no sidecars.
+- **Red hat.** Operators want a second load to be cheap. A lake that shows a deleted tenant is the worst result.
+- **Black hat.** One member is in memory during its `add`. A load with no deadline can run long. Range deletes leave data in SST files until compaction.
+- **Yellow hat.** Handlers read the lake with the same extractor as other data. The lake survives a restart.
+- **Green hat.** Key rows by table first, so one prefix scan reads a table across all members.
+- **Blue hat.** Codec first (pure, with property tests), then the source, then the sink, then an end-to-end test with a real `FleetLake`.
+
+### 9.4 Decisions
+
+- The rows are in a user column family that the app names. The catalog is in `autumn_lake` under `<cf> 0xFF`. Config key `lake = true` opens it.
+- A row key is `<table> 0xFF <member> 0xFF <row u64 BE>`. The row number is the place in the table scan.
+- A row value is a JSON object of the columns. `LakeRow::decode` gives Autumn's `LakeValue`.
+- The sink takes slot databases.
+- Autumn 0.11 restores only `SQLite` WAL replicas, so a RocksDB fleet cannot be a lake source. Autumn `main` adds `LakeFormat::Generations` and `LakeSink::check_identity` (issue 3770). With that release, the sink can also take RocksDB members: check the identity in `autumn_fleet`, then copy the key-value pairs under the member prefix.

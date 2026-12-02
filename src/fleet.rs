@@ -202,6 +202,7 @@ impl RocksDbEngine {
         config.create_if_missing = true;
         config.cache = false;
         config.sessions = false;
+        config.lake = false;
         config.block_cache_bytes = None;
         config.fleet_identity = true;
         config
@@ -649,7 +650,7 @@ impl axum::extract::FromRequestParts<AppState> for FleetRocksDb {
 /// ```
 ///
 /// The top keys are the Autumn fleet keys (`[database.fleet]`). `engine` has the `[rocksdb]` keys,
-/// except `path`, `cache`, `sessions` and `block_cache_bytes`. The variables `AUTUMN_ROCKSDB_FLEET__ROOT` and
+/// except `path`, `cache`, `sessions`, `lake` and `block_cache_bytes`. The variables `AUTUMN_ROCKSDB_FLEET__ROOT` and
 /// `AUTUMN_ROCKSDB_FLEET__OWNERSHIP__OWNER` set `root` and `ownership.owner`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -835,6 +836,12 @@ impl RocksDbFleetConfig {
             return fail(
                 "engine.cache",
                 "and `engine.sessions` must be `false`: a fleet database is not the app cache",
+            );
+        }
+        if self.engine.lake {
+            return fail(
+                "engine.lake",
+                "must be `false`: a fleet database is not a lake",
             );
         }
         let mut engine = self.engine.clone();
