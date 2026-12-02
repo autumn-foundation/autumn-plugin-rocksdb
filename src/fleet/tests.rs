@@ -469,6 +469,10 @@ fn the_config_refuses_bad_values() {
             "mode = \"tenant\"\nroot = \"r\"\n[engine]\ncache = true",
             "engine.cache",
         ),
+        (
+            "mode = \"tenant\"\nroot = \"r\"\n[engine]\nlake = true",
+            "engine.lake",
+        ),
     ];
     for (text, needle) in cases {
         let err = RocksDbFleetConfig::from_table("rocksdb_fleet", table(text)).unwrap_err();

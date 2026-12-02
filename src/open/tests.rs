@@ -44,9 +44,10 @@ fn configured_and_reserved_column_families_open() {
     config.column_families = vec!["users".into(), "orders".into()];
     config.cache = true;
     config.sessions = true;
+    config.lake = true;
     let opened = open(&config, &[]).unwrap();
     assert_eq!(opened.column_families[0], "default");
-    for name in ["users", "orders", CACHE_CF, SESSIONS_CF] {
+    for name in ["users", "orders", CACHE_CF, SESSIONS_CF, LAKE_CF] {
         assert!(opened.column_families.iter().any(|n| n == name), "{name}");
         opened.db.put_cf(cf(&opened, name), b"k", b"v").unwrap();
     }
@@ -57,6 +58,7 @@ fn reserved_column_families_are_closed_when_not_in_use() {
     let opened = open(&RocksDbConfig::default(), &[]).unwrap();
     assert!(opened.db.cf_handle(CACHE_CF).is_none());
     assert!(opened.db.cf_handle(SESSIONS_CF).is_none());
+    assert!(opened.db.cf_handle(LAKE_CF).is_none());
 }
 
 #[test]

@@ -42,6 +42,9 @@ pub const SESSIONS_CF: &str = "autumn_sessions";
 /// The column family of the fleet identity: the key name and the epoch.
 pub const FLEET_CF: &str = "autumn_fleet";
 
+/// The column family of the lake catalog: one manifest for each member of each lake.
+pub const LAKE_CF: &str = "autumn_lake";
+
 /// The memtable arena block size with shared memory. The default block is near 1 MiB.
 const SHARED_ARENA_BLOCK_BYTES: usize = 64 * 1024;
 
@@ -260,6 +263,7 @@ fn column_family_names(
         (config.cache, CACHE_CF),
         (config.sessions, SESSIONS_CF),
         (config.fleet_identity, FLEET_CF),
+        (config.lake, LAKE_CF),
     ]
     .into_iter()
     .filter(|(used, _)| *used)

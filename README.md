@@ -78,6 +78,7 @@ cache = false                  # true installs RocksCache as the app cache
 cache_ttl_secs = 86400         # the longest cache TTL
 sessions = false               # true installs RocksSessionStore
 # session_ttl_secs = 86400     # default: session.max_age_secs of Autumn
+lake = false                   # true opens autumn_lake, the catalog of RocksLakeSink
 health_check = true
 flush_on_shutdown = true
 compression = "lz4"            # "none", "lz4", "zstd" or "snappy"
@@ -253,7 +254,7 @@ pub async fn run() {
 # fn main() {}
 ```
 
-The plugin reads `[rocksdb_fleet]`. The top keys are the Autumn fleet keys, as in `[database.fleet]`. `engine` has the `[rocksdb]` keys, except `path`, `cache`, `sessions` and `block_cache_bytes`:
+The plugin reads `[rocksdb_fleet]`. The top keys are the Autumn fleet keys, as in `[database.fleet]`. `engine` has the `[rocksdb]` keys, except `path`, `cache`, `sessions`, `lake` and `block_cache_bytes`:
 
 ```toml
 [rocksdb_fleet]
@@ -288,6 +289,55 @@ owner = "host-a"
 - Replication uses Autumn generations. Core ships only files with a new content hash. RocksDB never changes an SST file, so a small write ships its new SST files and the `MANIFEST`. A compaction or a new open also ships the files that it writes. The RPO is `ship_every_secs`. A new host with no volume restores the newest generation.
 - The plugin closes idle databases, and all databases at shutdown, in each role.
 - The engine passes the Autumn fleet conformance kit (`autumn_web::plugin_conformance::fleet`) in tenant mode and in slot mode.
+
+## Fleet lake
+
+The `lake` feature gives `RocksLakeSink`, a `LakeSink` of the Autumn fleet lake. Autumn's `FleetLake` restores the replicas of a SQLite fleet from object storage. The sink copies each restored member into one RocksDB column family. The lake stays between loads, so a new load restores only the members that changed. The feature turns on the `sqlite` feature of `autumn-web`.
+
+```toml
+[dependencies]
+autumn-plugin-rocksdb = { version = "0.5", features = ["lake"] }
+```
+
+```rust,no_run
+# #[cfg(feature = "lake")]
+# mod example {
+use autumn_plugin_rocksdb::lake::{self, LakeRow, RocksLakeSink};
+use autumn_plugin_rocksdb::{RocksDb, RocksDbConfig};
+use autumn_web::db::fleet::DatabaseFleet;
+
+pub async fn refresh(fleet: &DatabaseFleet) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = RocksDbConfig::default();
+    config.path = "data/lake".into();
+    config.column_families = vec!["lake".into()];
+    config.lake = true;
+    let db = RocksDb::open(config).await?;
+
+    let sink = RocksLakeSink::open(&db, "lake").await?;
+    let load = fleet.lake()?.load(sink).await?;
+    println!("added {:?}, kept {:?}, dropped {:?}", load.lake.added, load.lake.kept, load.lake.dropped);
+
+    let page = db.cf("lake").scan().prefix(lake::member_prefix("notes", "tenant:acme")).fetch().await?;
+    for entry in &page.entries {
+        let row = LakeRow::decode(entry)?;
+        println!("{} {:?}", row.row, row.values.get("body"));
+    }
+    Ok(())
+}
+# }
+# fn main() {}
+```
+
+- Set `lake = true`. The plugin then opens `autumn_lake` (`LAKE_CF`), the catalog. Each member of each lake has one manifest: its replica generation, its table row counts and its table filter. `lake::catalog(&db, cf)` reads them.
+- The rows are in a user column family that you name. A row key is `<table> 0xFF <member> 0xFF <row>`. `<member>` is `tenant:<id>` or `slot:<nnnnn>`. `<row>` is the place of the row in the table scan, as a big-endian `u64`. `lake::table_prefix` and `lake::member_prefix` give scan prefixes.
+- A row value is a JSON object of the columns. `LakeRow::decode` gives each value with its SQLite storage class. A blob is `{"blob": "<hex>"}`. A real that is not finite is `{"real": "inf"}`, `"-inf"` or `"nan"`.
+- The sink copies each app table. It skips `sqlite_*`, `_autumn_*` and `__diesel*`. `with_tables` limits the tables.
+- Core runs the inclusion rule: tombstones, markers and `as_of`. The sink keeps a member when it holds the same generation, and restores it when the generation or the table filter changed. At the end of a load, it removes each member that core did not include. So a deleted tenant leaves the lake.
+- Each member is one atomic write: the old rows go, the new rows and the manifest come. A failed member writes nothing. A load that fails keeps the members that it added. The next load that ends drops the members that left the fleet. The sink holds one member in memory, up to `with_max_member_bytes` (256 MiB by default). The key and value size limits apply to each row.
+- The sink takes slot databases. A slot member holds the rows of each tenant of the slot.
+- The sink holds one call slot from `open` until the load ends. The wait for the slot has the call timeout. The load itself has no timeout. A close fails the load.
+- Make a new sink for each load. Lakes in two column families do not share members.
+- Autumn 0.11 restores SQLite replicas only. A RocksDB fleet ships generations, which the 0.11 lake does not read.
 
 ## Operations
 

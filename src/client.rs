@@ -144,6 +144,29 @@ pub struct Batch {
     writes: Vec<Write>,
 }
 
+/// One call slot that a long job holds. Use it only on a blocking thread.
+#[cfg(feature = "lake")]
+pub(crate) struct Lease {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    db: RocksDb,
+}
+
+#[cfg(feature = "lake")]
+impl Lease {
+    /// The database. It gives [`RocksDbError::ShuttingDown`] after a close starts.
+    pub(crate) fn database(&self) -> Result<Arc<Database>, RocksDbError> {
+        if self.db.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(RocksDbError::ShuttingDown);
+        }
+        self.db.database().ok_or(RocksDbError::ShuttingDown)
+    }
+
+    /// The handle of the leased database.
+    pub(crate) const fn handle(&self) -> &RocksDb {
+        &self.db
+    }
+}
+
 /// Counts one call. A dropped call counts as cancelled.
 struct Guard<'a> {
     metrics: &'a Metrics,
@@ -280,7 +303,7 @@ impl RocksDb {
     }
 
     /// Refuses an operation that sees the whole database in a tenant scope.
-    const fn check_unscoped(&self, operation: &'static str) -> Result<(), RocksDbError> {
+    pub(crate) const fn check_unscoped(&self, operation: &'static str) -> Result<(), RocksDbError> {
         if self.scope.is_some() {
             return Err(RocksDbError::NotSupported { operation });
         }
@@ -448,7 +471,7 @@ impl RocksDb {
     }
 
     /// Refuses reserved names for the user API and names that are not open.
-    fn check_name(&self, name: &str, internal: bool) -> Result<(), RocksDbError> {
+    pub(crate) fn check_name(&self, name: &str, internal: bool) -> Result<(), RocksDbError> {
         if !internal && name.starts_with(RESERVED_PREFIX) {
             return Err(RocksDbError::ReservedColumnFamily {
                 name: name.to_owned(),
@@ -462,7 +485,7 @@ impl RocksDb {
         Ok(())
     }
 
-    fn check_key(&self, key: &[u8]) -> Result<(), RocksDbError> {
+    pub(crate) fn check_key(&self, key: &[u8]) -> Result<(), RocksDbError> {
         let limit = self.inner.config.max_key_bytes;
         if key.len() > limit {
             return Err(RocksDbError::KeyTooLarge {
@@ -473,7 +496,7 @@ impl RocksDb {
         Ok(())
     }
 
-    fn check_value(&self, value: &[u8]) -> Result<(), RocksDbError> {
+    pub(crate) fn check_value(&self, value: &[u8]) -> Result<(), RocksDbError> {
         let limit = self.inner.config.max_value_bytes;
         if value.len() > limit {
             return Err(RocksDbError::ValueTooLarge {
@@ -507,6 +530,29 @@ impl RocksDb {
         }
         let permit = self.inner.permits.try_acquire().ok()?;
         Some((permit, self.database()?))
+    }
+
+    /// Takes one call slot for a long job, for example a lake load. The wait for the slot has the call deadline.
+    ///
+    /// The slot stays taken until the lease drops. Each use of the lease checks the shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RocksDbError::ShuttingDown`] or [`RocksDbError::Timeout`].
+    #[cfg(feature = "lake")]
+    pub(crate) async fn lease(&self) -> Result<Lease, RocksDbError> {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(RocksDbError::ShuttingDown);
+        }
+        let timeout = self.inner.config.timeout();
+        let permit = tokio::time::timeout(timeout, Arc::clone(&self.inner.permits).acquire_owned())
+            .await
+            .map_err(|_| RocksDbError::Timeout { timeout })?
+            .map_err(|_| RocksDbError::ShuttingDown)?;
+        Ok(Lease {
+            _permit: permit,
+            db: self.clone(),
+        })
     }
 
     /// Reads a database property on a blocking thread. It does not use a call slot.
@@ -690,7 +736,7 @@ impl RocksDb {
     }
 
     /// Runs `work` with a call slot. The size limits and the reserved names do not apply.
-    #[cfg(feature = "fleet")]
+    #[cfg(any(feature = "fleet", feature = "lake"))]
     pub(crate) async fn internal<T, F>(&self, work: F) -> Result<T, RocksDbError>
     where
         T: Send + 'static,

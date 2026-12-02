@@ -130,6 +130,8 @@ pub struct RocksDbConfig {
     pub cache: bool,
     /// If `true`, the plugin installs [`RocksSessionStore`](crate::RocksSessionStore) as the session store.
     pub sessions: bool,
+    /// If `true`, the open makes `autumn_lake`, the catalog of `RocksLakeSink` (feature `lake`).
+    pub lake: bool,
     /// The session time to live in seconds. `None` uses `session.max_age_secs` of Autumn.
     pub session_ttl_secs: Option<u64>,
     /// The longest cache time to live in seconds. A cache entry without a TTL gets this TTL.
@@ -172,6 +174,7 @@ impl Default for RocksDbConfig {
             sync_writes: false,
             cache: false,
             sessions: false,
+            lake: false,
             session_ttl_secs: None,
             cache_ttl_secs: 86_400,
             health_check: true,
@@ -213,6 +216,7 @@ const LEAVES: &[(&str, Kind)] = &[
     ("sync_writes", Kind::Bool),
     ("cache", Kind::Bool),
     ("sessions", Kind::Bool),
+    ("lake", Kind::Bool),
     ("session_ttl_secs", Kind::Unsigned),
     ("cache_ttl_secs", Kind::Unsigned),
     ("health_check", Kind::Bool),
