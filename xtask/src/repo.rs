@@ -39,11 +39,9 @@ pub const TASKS: &[Task] = &[
     Task {
         name: "doc",
         about: "Build the API docs with warnings denied.",
-        steps: &[Step::CmdEnv(
-            "warnings",
-            &[("RUSTDOCFLAGS", "-D")],
+        steps: &[Step::CargoEnv(
+            &[("RUSTDOCFLAGS", "-D warnings")],
             &[
-                "cargo",
                 "doc",
                 "--locked",
                 "--no-deps",
