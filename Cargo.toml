@@ -11,6 +11,10 @@ keywords = ["autumn", "rocksdb", "key-value", "cache", "plugin"]
 categories = ["web-programming", "database"]
 exclude = [".github/", "docs/", "CLAUDE.md", "clippy.toml", "proptest-regressions/"]
 
+[workspace]
+# The xtask crate is the task runner. It is not published.
+members = [".", "xtask"]
+
 [features]
 # RocksDB writes Snappy blocks by default. `snappy` lets the plugin read files from other tools.
 default = ["lz4", "zstd", "snappy"]
