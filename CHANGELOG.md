@@ -1,5 +1,15 @@
 # Changelog
 
+
+## [0.6.0] - 2026-12-16
+
+### Changed
+
+- **Breaking:** Support `autumn-web` 0.12. The plugin now needs `autumn-web`
+  0.12. Apps on `autumn-web` 0.11 stay on 0.5.0.
+- The fleet has the name `rocksdb` (`FLEET_NAME`). It joins the slot
+  ownership that the app shares between its fleets (`join_ownership`).
+
 ## Unreleased
 
 ### Added

@@ -14,7 +14,7 @@ An [Autumn](https://github.com/autumn-foundation/autumn) plugin for [RocksDB](ht
 
 ```toml
 [dependencies]
-autumn-plugin-rocksdb = "0.5"
+autumn-plugin-rocksdb = "0.6"
 ```
 
 ```rust,no_run
@@ -226,7 +226,7 @@ The `fleet` feature gives each tenant (or each slot) its own RocksDB database. A
 
 ```toml
 [dependencies]
-autumn-plugin-rocksdb = { version = "0.5", features = ["fleet"] }
+autumn-plugin-rocksdb = { version = "0.6", features = ["fleet"] }
 ```
 
 ```rust,no_run
@@ -296,7 +296,7 @@ The `lake` feature gives `RocksLakeSink`, a `LakeSink` of the Autumn fleet lake.
 
 ```toml
 [dependencies]
-autumn-plugin-rocksdb = { version = "0.5", features = ["lake"] }
+autumn-plugin-rocksdb = { version = "0.6", features = ["lake"] }
 ```
 
 ```rust,no_run
@@ -337,7 +337,7 @@ pub async fn refresh(fleet: &DatabaseFleet) -> Result<(), Box<dyn std::error::Er
 - The sink takes slot databases. A slot member holds the rows of each tenant of the slot.
 - The sink holds one call slot from `open` until the load ends. The wait for the slot has the call timeout. The load itself has no timeout. A close fails the load.
 - Make a new sink for each load. Lakes in two column families do not share members.
-- Autumn 0.11 restores SQLite replicas only. A RocksDB fleet ships generations, which the 0.11 lake does not read.
+- The sink reads SQLite replicas (`LakeFormat::Wal`) only. It refuses a generations member, such as the replica of a RocksDB fleet.
 
 ## Operations
 
