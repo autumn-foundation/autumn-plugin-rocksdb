@@ -145,12 +145,16 @@ async fn a_replicated_engine_passes_every_check() {
         let report = run_fleet_conformance("rocksdb", &fixture, scratch.path()).await;
         assert!(report.passed(), "{mode:?}: {}", report.to_text_report());
         for check in &report.checks {
+            // The engine ships generations, so the log replay check skips.
+            let expected = if check.name == "fleet-log-replay" {
+                CheckStatus::Skip
+            } else {
+                CheckStatus::Pass
+            };
             assert_eq!(
-                check.status,
-                CheckStatus::Pass,
+                check.status, expected,
                 "{mode:?} {}: {}",
-                check.name,
-                check.message
+                check.name, check.message
             );
         }
     }
@@ -1012,4 +1016,26 @@ fn the_readme_fleet_config_is_valid() {
         panic!("[rocksdb_fleet] is a table");
     };
     RocksDbFleetConfig::from_table("rocksdb_fleet", section).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_named_fleet_joins_the_shared_slot_ownership() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut table = toml::Table::new();
+    table.insert("mode".to_owned(), "tenant".into());
+    table.insert(
+        "root".to_owned(),
+        scratch.path().join("fleet").display().to_string().into(),
+    );
+    let mut ownership = toml::Table::new();
+    ownership.insert("owner".to_owned(), "host-a".into());
+    table.insert("ownership".to_owned(), ownership.into());
+    let config = RocksDbFleetConfig::new(toml::Value::Table(table).try_into().unwrap());
+    let state = AppState::for_test().with_pool(control_pool(scratch.path()));
+    let runtime = start(&state, &config, config.engine()).await.unwrap();
+    assert_eq!(runtime.fleet.display_name(), FLEET_NAME);
+    let shared = autumn_web::fleet::shared_ownership(&state).expect("a shared ownership");
+    let own = runtime.fleet.ownership().expect("the fleet has ownership");
+    assert!(Arc::ptr_eq(&shared, own));
+    runtime.shutdown().await;
 }
