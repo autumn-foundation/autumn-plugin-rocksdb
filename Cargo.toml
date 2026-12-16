@@ -1,6 +1,6 @@
 [package]
 name = "autumn-plugin-rocksdb"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.97"
 description = "Autumn plugin: a RocksDB key-value store, cache and session store for Autumn apps."
@@ -33,7 +33,7 @@ lake = ["autumn-web/sqlite"]
 
 [dependencies]
 # No default features: the host app selects the Autumn features.
-autumn-web = { version = ">=0.11, <0.12", default-features = false }
+autumn-web = { version = ">=0.12, <0.13", default-features = false }
 axum = { version = "0.8", default-features = false }
 http = "1"
 rocksdb = { version = "0.25", default-features = false, features = ["bindgen-runtime"] }
@@ -46,7 +46,7 @@ toml = "1.1"
 tracing = "0.1"
 
 [dev-dependencies]
-autumn-web = { version = ">=0.11, <0.12", default-features = false, features = ["plugin-conformance", "sqlite"] }
+autumn-web = { version = ">=0.12, <0.13", default-features = false, features = ["plugin-conformance", "sqlite"] }
 proptest = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

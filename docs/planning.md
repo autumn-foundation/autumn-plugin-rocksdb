@@ -307,7 +307,7 @@ Autumn ADR 0040 §6 gives the `LakeSink` seam. Core runs the inclusion rule (tom
 6. Take slot databases. Key each row by its member.
 7. A table filter, as `FleetLake::with_tables` gives the `SQLite` lake.
 8. Write a Parquet file. (Out of scope: a Parquet sink does not need RocksDB.)
-9. Load the replicas of a RocksDB fleet. (Out of scope for Autumn 0.11: see 9.4.)
+9. Load the replicas of a RocksDB fleet. (Out of scope for Autumn 0.12: see 9.4.)
 
 ### 9.2 Reverse brainstorming
 
@@ -329,7 +329,7 @@ Autumn ADR 0040 §6 gives the `LakeSink` seam. Core runs the inclusion rule (tom
 
 ### 9.3 Six thinking hats
 
-- **White hat.** `LakeSink` has `add`, `has`, `keep`, `finish` and `TAKES_SLOTS`. Core calls the sink on one blocking thread. `LakeMember` is `#[non_exhaustive]`. In Autumn 0.11, a member is a checkpointed `SQLite` file with no sidecars.
+- **White hat.** `LakeSink` has `add`, `has`, `keep`, `finish` and `TAKES_SLOTS`. Core calls the sink on one blocking thread. `LakeMember` is `#[non_exhaustive]`. In Autumn 0.12, a member is a checkpointed `SQLite` file with no sidecars.
 - **Red hat.** Operators want a second load to be cheap. A lake that shows a deleted tenant is the worst result.
 - **Black hat.** One member is in memory during its `add`. A load with no deadline can run long. Range deletes leave data in SST files until compaction.
 - **Yellow hat.** Handlers read the lake with the same extractor as other data. The lake survives a restart.
@@ -342,4 +342,4 @@ Autumn ADR 0040 §6 gives the `LakeSink` seam. Core runs the inclusion rule (tom
 - A row key is `<table> 0xFF <member> 0xFF <row u64 BE>`. The row number is the place in the table scan.
 - A row value is a JSON object of the columns. `LakeRow::decode` gives Autumn's `LakeValue`.
 - The sink takes slot databases.
-- Autumn 0.11 restores only `SQLite` WAL replicas, so a RocksDB fleet cannot be a lake source. Autumn `main` adds `LakeFormat::Generations` and `LakeSink::check_identity` (issue 3770). With that release, the sink can also take RocksDB members: check the identity in `autumn_fleet`, then copy the key-value pairs under the member prefix.
+- Autumn 0.12 restores only `SQLite` WAL replicas, so a RocksDB fleet cannot be a lake source. Autumn `main` adds `LakeFormat::Generations` and `LakeSink::check_identity` (issue 3770). With that release, the sink can also take RocksDB members: check the identity in `autumn_fleet`, then copy the key-value pairs under the member prefix.
